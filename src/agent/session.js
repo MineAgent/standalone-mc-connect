@@ -1,0 +1,768 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 MineAgent
+
+import { randomBytes, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { buildModelContext } from './context.js';
+import { normalizeAnswers } from './questions.js';
+import { streamChat } from '../llm/client.js';
+
+/**
+ * 会话操作错误，会作为 API 错误返回。
+ */
+export class SessionError extends Error {
+  constructor(message, status = 409) {
+    super(message);
+    this.name = 'SessionError';
+    this.status = status;
+  }
+}
+
+/**
+ * 用户取消提问时，工具调用以错误结束，但模型可以继续处理别的选择。
+ */
+export class QuestionCanceledError extends Error {
+  constructor(message = '用户取消了提问。') {
+    super(message);
+    this.name = 'QuestionCanceledError';
+  }
+}
+
+/**
+ * 统一判断取消错误。
+ * @param {unknown} error 错误。
+ * @returns {boolean} 是否取消。
+ */
+function isAbortError(error) {
+  return error?.name === 'AbortError' || error instanceof DOMException && error.name === 'AbortError';
+}
+
+/**
+ * 构造取消错误对象。
+ * @returns {Error} 错误。
+ */
+function abortError() {
+  const error = new Error('操作已停止');
+  error.name = 'AbortError';
+  return error;
+}
+
+/**
+ * 精简错误文本。
+ * @param {unknown} error 错误。
+ * @returns {string} 文本。
+ */
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * 从 content 块中拼出文本。
+ * @param {object[]} content 内容块。
+ * @returns {string} 文本。
+ */
+function contentText(content) {
+  return (Array.isArray(content) ? content : [])
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
+/**
+ * 从 content 块中取出图片。
+ * @param {object[]} content 内容块。
+ * @returns {object[]} 图片块。
+ */
+function contentImages(content) {
+  return (Array.isArray(content) ? content : [])
+    .filter((block) => block?.type === 'image' && typeof block.assetId === 'string');
+}
+
+/**
+ * 生成不重复的 8 位任务 id。
+ * @param {Map<string, object>} jobs 已有任务。
+ * @returns {string} id。
+ */
+function jobIdFor(jobs) {
+  for (;;) {
+    const id = randomBytes(4).toString('hex');
+    if (!jobs.has(id)) return id;
+  }
+}
+
+/**
+ * 一个持久会话的运行时。会话文件是唯一持久记录；模型、工具、事件和提问都围绕它工作。
+ */
+export class AgentSession extends EventEmitter {
+  /**
+   * @param {object} options 选项。
+   * @param {import('../sessions/log.js').SessionLog} options.log 持久日志。
+   * @param {import('../settings.js').Settings} options.settings 设置。
+   * @param {object} options.tools 工具运行时。
+   * @param {object} options.eventHub 事件总线。
+   * @param {object} [options.logger] 控制台日志。
+   * @param {typeof streamChat} [options.llmCall] 测试注入。
+   */
+  constructor({ log, settings, tools, eventHub, logger, llmCall = streamChat }) {
+    super();
+    this.log = log;
+    this.settings = settings;
+    this.tools = tools;
+    this.eventHub = eventHub;
+    this.logger = logger;
+    this.llmCall = llmCall;
+
+    this.active = false;
+    this.activePromise = undefined;
+    this.abortController = undefined;
+    this.pendingWake = 0;
+    this.stopping = false;
+    this.stopRequested = false;
+    this.status = 'idle';
+    this.lastError = undefined;
+    this.pendingQuestion = undefined;
+    this.jobs = new Map();
+    this.waitJobId = undefined;
+    this.subscription = undefined;
+    this.streamId = undefined;
+
+    this.onLogAppend = (entry) => {
+      this.emit('event', { type: 'entry', entry });
+    };
+    this.log.on('append', this.onLogAppend);
+  }
+
+  /** 会话 id。 */
+  get id() {
+    return this.log.id;
+  }
+
+  /**
+   * 检查当前模型设置是否能继续这个会话。
+   * 会话创建时固定的图片策略不能被悄悄改写。
+   * @returns {{baseUrl: string, model: string, apiKey: string, supportsImages: boolean}} 模型设置。
+   */
+  #usableModel() {
+    const selection = this.settings.resolveSessionModel(this.log.header);
+    const usable = this.settings.usableModel(selection.id);
+    if (usable.error !== undefined) throw new SessionError(usable.error, 409);
+    const model = usable.profile;
+    if (this.log.header.imagePolicy === true && model.supportsImages !== true) {
+      throw new SessionError(
+        `这个会话创建时启用了图片输入，但所选模型“${model.name}”目前不支持图片。请换回支持图片的模型配置，或新建会话；本程序不会删除旧历史中的图片来强行继续。`,
+        409,
+      );
+    }
+    return model;
+  }
+
+  /**
+   * 给页面的模型信息；不存在或缺失时也让页面知道所选 id。
+   * @returns {object | null} 模型公开信息。
+   */
+  #modelInfo() {
+    const selection = this.settings.resolveSessionModel(this.log.header);
+    if (selection.id === undefined) return null;
+    const view = this.settings.modelView(selection.id);
+    return view === undefined
+      ? {
+        id: selection.id,
+        name: '模型不存在',
+        baseUrl: '',
+        model: '',
+        supportsImages: false,
+        hasApiKey: false,
+        ready: false,
+        missing: true,
+      }
+      : view;
+  }
+
+  /**
+   * 把新输入标记为待处理并唤醒运行。
+   */
+  #wake() {
+    this.pendingWake += 1;
+    this.kick();
+  }
+
+  /**
+   * 没有运行中任务时启动一次 Agent 运行。
+   */
+  kick() {
+    if (this.stopping || this.active || this.pendingWake <= 0) return;
+    const controller = new AbortController();
+    this.active = true;
+    this.abortController = controller;
+    this.lastError = undefined;
+    this.#setStatus('running');
+    this.activePromise = this.#run(controller.signal)
+      .catch((error) => {
+        // #run 自己处理正常错误；这里只兜底防止 Promise 未处理。
+        this.logger?.warn?.(`Agent 运行出现未处理错误：${errorText(error)}`);
+      })
+      .finally(() => {
+        const previousStatus = this.lastRunStatus;
+        this.active = false;
+        this.abortController = undefined;
+        this.activePromise = undefined;
+        this.streamId = undefined;
+        if (this.stopping || this.stopRequested) {
+          this.#setStatus(this.lastError ? 'error' : 'idle');
+        } else if (previousStatus === 'error') {
+          this.#setStatus('error');
+        } else {
+          this.#setStatus('idle');
+        }
+        if (
+          previousStatus === 'finished'
+          && !this.stopping
+          && !this.stopRequested
+          && this.pendingWake > 0
+        ) {
+          this.kick();
+        }
+      });
+  }
+
+  /**
+   * 更新运行状态并广播。
+   * @param {'idle'|'running'|'waiting_user'|'error'} status 状态。
+   * @param {string} [message] 说明。
+   */
+  #setStatus(status, message) {
+    this.status = status;
+    this.emit('event', {
+      type: 'run',
+      status,
+      ...(message === undefined ? {} : { message }),
+    });
+  }
+
+  /**
+   * 一个 Agent 运行链。每个模型步骤都可能产生工具调用和后续步骤。
+   * @param {AbortSignal} signal 取消信号。
+   * @returns {Promise<void>}
+   */
+  async #run(signal) {
+    const runId = randomUUID();
+    let status = 'finished';
+    this.lastRunStatus = undefined;
+    try {
+      this.log.append({ type: 'run_started', runId });
+      while (!signal.aborted) {
+        this.pendingWake = 0;
+        const model = this.#usableModel();
+        const context = buildModelContext(this.log, {
+          imagesEnabled: this.log.header.imagePolicy === true,
+          currentModel: model.model,
+        });
+        const streamId = randomUUID();
+        this.streamId = streamId;
+        this.emit('event', { type: 'assistant_start', streamId });
+        let result;
+        try {
+          result = await this.llmCall({
+            settings: model,
+            messages: context.messages,
+            tools: context.tools,
+            signal,
+            onText: (text) => {
+              if (!signal.aborted) this.emit('event', { type: 'assistant_delta', streamId, text });
+            },
+            onReasoning: (text) => {
+              if (!signal.aborted) this.emit('event', { type: 'assistant_reasoning', streamId, text });
+            },
+          });
+        } catch (error) {
+          this.emit('event', { type: 'assistant_abort', streamId });
+          if (signal.aborted || isAbortError(error)) {
+            status = 'stopped';
+            break;
+          }
+          throw error;
+        }
+        this.streamId = undefined;
+        if (signal.aborted) {
+          this.emit('event', { type: 'assistant_abort', streamId });
+          status = 'stopped';
+          break;
+        }
+        if ((result.content?.length ?? 0) === 0 && result.toolCalls.length === 0) {
+          throw new SessionError('模型返回了空响应，没有文本也没有工具调用。', 502);
+        }
+        const assistantEntry = this.log.append({
+          type: 'assistant_message',
+          id: randomUUID(),
+          content: result.content.length > 0 ? [{ type: 'text', text: result.content }] : [],
+          tool_calls: result.toolCalls.map((call) => ({
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments,
+          })),
+          ...(result.reasoning.length > 0 ? { reasoning: result.reasoning } : {}),
+          model: model.model,
+        });
+        if (result.toolCalls.length === 0) {
+          if (this.pendingWake > 0) continue;
+          status = 'finished';
+          break;
+        }
+        const aborted = await this.#executeToolCalls(assistantEntry, signal);
+        if (aborted || signal.aborted) {
+          status = 'stopped';
+          break;
+        }
+      }
+      if (signal.aborted && status !== 'stopped') status = 'stopped';
+    } catch (error) {
+      if (signal.aborted || this.stopRequested) {
+        status = 'stopped';
+      } else {
+        status = 'error';
+        const message = errorText(error);
+        this.lastError = message;
+        try {
+          this.log.append({ type: 'run_event', event: 'error', message });
+        } catch (logError) {
+          this.logger?.warn?.(`记录运行错误失败：${errorText(logError)}`);
+        }
+        this.emit('event', { type: 'error', message });
+      }
+    } finally {
+      this.lastRunStatus = status;
+      try {
+        this.log.append({ type: 'run_finished', runId, status });
+      } catch (error) {
+        this.logger?.warn?.(`记录运行结束失败：${errorText(error)}`);
+      }
+      this.streamId = undefined;
+    }
+  }
+
+  /**
+   * 依次执行一次助手消息中的工具调用并落盘结果。
+   * @param {object} assistantEntry 助手消息。
+   * @param {AbortSignal} signal 取消。
+   * @returns {Promise<boolean>} 是否因取消而提前结束。
+   */
+  async #executeToolCalls(assistantEntry, signal) {
+    const calls = assistantEntry.tool_calls;
+    const canceledContent = [{
+      type: 'text',
+      text: '用户停止了当前活动；该工具调用未执行或已中断，不能假定它已经生效或没有生效。',
+    }];
+    for (let index = 0; index < calls.length; index += 1) {
+      const call = calls[index];
+      if (signal.aborted) {
+        for (let rest = index; rest < calls.length; rest += 1) {
+          this.#appendToolResult(calls[rest], 'cancelled', canceledContent, { interrupted: true });
+        }
+        return true;
+      }
+      let args;
+      try {
+        const raw = typeof call.arguments === 'string' ? call.arguments.trim() : '';
+        args = raw.length === 0 ? {} : JSON.parse(raw);
+        if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+          throw new Error('工具参数必须是 JSON 对象。');
+        }
+      } catch (error) {
+        this.#appendToolResult(call, 'error', [{
+          type: 'text',
+          text: `工具参数不是合法 JSON 对象：${errorText(error)}`,
+        }]);
+        continue;
+      }
+      let result;
+      try {
+        result = await this.tools.execute(call.name, args, {
+          session: this,
+          callId: call.id,
+          signal,
+        });
+      } catch (error) {
+        if (signal.aborted || isAbortError(error)) {
+          this.#appendToolResult(call, 'cancelled', canceledContent, { interrupted: true });
+          for (let rest = index + 1; rest < calls.length; rest += 1) {
+            this.#appendToolResult(calls[rest], 'cancelled', canceledContent, { interrupted: true });
+          }
+          return true;
+        }
+        this.#appendToolResult(call, 'error', [{
+          type: 'text',
+          text: errorText(error),
+        }]);
+        continue;
+      }
+      const content = Array.isArray(result?.content) ? result.content : [];
+      this.#appendToolResult(call, 'ok', content, result?.meta);
+    }
+    return signal.aborted;
+  }
+
+  /**
+   * 追加一条工具结果。
+   * @param {object} call 工具调用。
+   * @param {'ok'|'error'|'cancelled'|'unknown'} status 状态。
+   * @param {object[]} content 内容。
+   * @param {object} [meta] 附加元数据。
+   * @returns {object} 写入的记录。
+   */
+  #appendToolResult(call, status, content, meta) {
+    return this.log.append({
+      type: 'tool_result',
+      callId: call.id,
+      name: call.name,
+      status,
+      content,
+      ...(meta === undefined ? {} : { meta }),
+    });
+  }
+
+  /**
+   * 添加用户消息。未配置模型时拒绝，不把无法处理的输入写进会话。
+   * @param {string} text 用户输入。
+   * @returns {object} 日志记录。
+   */
+  sendUserMessage(text) {
+    if (this.stopping) throw new SessionError('会话正在停止，请稍后再发送。', 409);
+    if (typeof text !== 'string' || text.trim().length === 0) {
+      throw new SessionError('消息不能为空。', 400);
+    }
+    if (text.length > 32_000) throw new SessionError('消息不能超过 32000 字符。', 400);
+    this.#usableModel();
+    const entry = this.log.appendUserMessage(text);
+    this.#wake();
+    return entry;
+  }
+
+  /**
+   * 注入来自事件、任务完成、定时器或运行状态的上下文。
+   * @param {object} source 来源。
+   * @param {object[]} content 内容块。
+   * @param {{wake?: boolean}} [options] 是否唤醒 Agent。
+   * @returns {object} 记录。
+   */
+  injectContext(source, content, options = {}) {
+    const entry = this.log.appendContext(source, content);
+    if (options.wake !== false) this.#wake();
+    return entry;
+  }
+
+  /**
+   * 追加不进入模型上下文的日志（主要是 Lua 输出）。
+   * @param {object} fields 字段。
+   * @returns {object} 记录。
+   */
+  appendLog(fields) {
+    return this.log.append({ type: 'log', ...fields });
+  }
+
+  /** 给页面的后台任务列表。 */
+  #publicJobs() {
+    return [...this.jobs.values()].map((job) => ({
+      id: job.id,
+      name: job.name,
+      startedAt: job.startedAt,
+    }));
+  }
+
+  /**
+   * 开始一个后台任务。任务完成后把结果作为上下文消息追加。
+   * @param {string} name 工具名。
+   * @param {(signal: AbortSignal, id: string) => Promise<{content?: object[], failed?: boolean}>} runner 执行器。
+   * @param {{wait?: boolean}} [options] 选项。
+   * @returns {{id: string, promise: Promise<void>}} 任务。
+   */
+  startJob(name, runner, options = {}) {
+    if (this.stopping) throw new SessionError('会话正在停止，不能启动后台任务。', 409);
+    if (options.wait === true) {
+      if (this.waitJobId !== undefined && this.jobs.has(this.waitJobId)) {
+        throw new SessionError('当前会话已有一个等待中的 wait 定时器，请等它到点后再调用。', 409);
+      }
+    }
+    const id = jobIdFor(this.jobs);
+    const controller = new AbortController();
+    const job = {
+      id,
+      name,
+      controller,
+      startedAt: new Date().toISOString(),
+      promise: undefined,
+    };
+    this.jobs.set(id, job);
+    if (options.wait === true) this.waitJobId = id;
+    this.emit('event', { type: 'jobs', jobs: this.#publicJobs() });
+
+    job.promise = (async () => {
+      let value;
+      try {
+        value = await runner(controller.signal, id);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        value = {
+          content: [{ type: 'text', text: `后台工具 ${name} 执行失败：${errorText(error)}` }],
+          failed: true,
+        };
+      } finally {
+        this.jobs.delete(id);
+        if (this.waitJobId === id) this.waitJobId = undefined;
+        this.emit('event', { type: 'jobs', jobs: this.#publicJobs() });
+      }
+      if (controller.signal.aborted) return;
+      const content = Array.isArray(value?.content) ? value.content : [];
+      const text = contentText(content);
+      const images = contentImages(content);
+      const failed = value?.failed === true;
+      const source = { kind: 'job', tool: name, jobId: id, ...(failed ? { failed: true } : {}) };
+      this.injectContext(source, [
+        {
+          type: 'text',
+          text: `后台工具 ${name}（${id}）${failed ? '失败' : '完成'}：\n\n${text}`,
+        },
+        ...images,
+      ]);
+    })();
+    return job;
+  }
+
+  /**
+   * 开始唯一的 wait 任务。
+   * @param {number} waitMs 毫秒。
+   * @returns {{id: string, promise: Promise<void>}} 任务。
+   */
+  startWaitJob(waitMs) {
+    return this.startJob('wait', async (signal) => {
+      await new Promise((resolve, reject) => {
+        if (signal.aborted) {
+          reject(abortError());
+          return;
+        }
+        let timer;
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(abortError());
+        };
+        timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, waitMs);
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      return { content: [{ type: 'text', text: `等待时间到了（${waitMs}ms）。` }] };
+    }, { wait: true });
+  }
+
+  /**
+   * 按 id 停止一次性 Lua。
+   * @param {string} id 任务 id。
+   * @returns {Promise<boolean>} 是否找到并停止。
+   */
+  async stopLuaJob(id) {
+    const job = this.jobs.get(id);
+    if (job === undefined || job.name !== 'mc_run_lua') return false;
+    job.controller.abort(abortError());
+    await job.promise.catch(() => {});
+    return true;
+  }
+
+  /**
+   * 等待用户回答一批问题。运行在回答或取消前保持等待。
+   * @param {string} callId 工具调用 id，也是页面的提问 id。
+   * @param {object[]} questions 已归一化的问题。
+   * @param {AbortSignal} signal 取消。
+   * @returns {Promise<object[]>} 作为工具结果的 content。
+   */
+  askUser(callId, questions, signal) {
+    if (this.pendingQuestion !== undefined) {
+      throw new SessionError('当前会话已有一个待回答的提问。', 409);
+    }
+    if (signal?.aborted) throw abortError();
+    const pending = {
+      callId,
+      createdAt: new Date().toISOString(),
+      questions,
+      resolve: undefined,
+      reject: undefined,
+      settled: false,
+    };
+    const promise = new Promise((resolve, reject) => {
+      pending.resolve = resolve;
+      pending.reject = reject;
+    });
+    this.pendingQuestion = pending;
+    const onAbort = () => {
+      if (pending.settled) return;
+      this.#closeQuestion(pending);
+      pending.settled = true;
+      pending.reject(abortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    this.emit('event', { type: 'question', question: this.#publicQuestion(pending) });
+    this.#setStatus('waiting_user');
+    return promise.finally(() => {
+      signal?.removeEventListener('abort', onAbort);
+      if (this.pendingQuestion === pending) this.#closeQuestion(pending);
+      if (!this.stopping && this.active) this.#setStatus('running');
+    });
+  }
+
+  /**
+   * 关闭当前提问并通知页面。
+   * @param {object} pending 问题。
+   */
+  #closeQuestion(pending) {
+    if (this.pendingQuestion !== pending) return;
+    this.pendingQuestion = undefined;
+    this.emit('event', { type: 'question', question: null });
+  }
+
+  /**
+   * 给页面的提问数据，不含 resolve/reject。
+   * @param {object} pending 问题。
+   * @returns {object} 数据。
+   */
+  #publicQuestion(pending) {
+    return {
+      callId: pending.callId,
+      createdAt: pending.createdAt,
+      questions: pending.questions,
+    };
+  }
+
+  /**
+   * 提交网页上的回答。
+   * @param {string} callId 提问 id。
+   * @param {unknown} rawAnswers 回答数组。
+   * @returns {boolean} 是否成功提交。
+   */
+  answerQuestion(callId, rawAnswers) {
+    const pending = this.pendingQuestion;
+    if (pending === undefined) throw new SessionError('当前没有待回答的提问。', 409);
+    if (pending.callId !== callId) throw new SessionError('提问已经失效或 id 不匹配。', 409);
+    const answers = normalizeAnswers(pending.questions, rawAnswers);
+    this.#closeQuestion(pending);
+    pending.settled = true;
+    pending.resolve([{
+      type: 'text',
+      text: JSON.stringify({ answers }),
+    }]);
+    return true;
+  }
+
+  /**
+   * 取消网页上的提问；工具结果会变成错误，模型可继续处理别的选择。
+   * @param {string} callId 提问 id。
+   * @returns {boolean} 是否成功取消。
+   */
+  cancelQuestion(callId) {
+    const pending = this.pendingQuestion;
+    if (pending === undefined) throw new SessionError('当前没有待回答的提问。', 409);
+    if (pending.callId !== callId) throw new SessionError('提问已经失效或 id 不匹配。', 409);
+    this.#closeQuestion(pending);
+    pending.settled = true;
+    pending.reject(new QuestionCanceledError());
+    return true;
+  }
+
+  /**
+   * 停止当前会话的活动：模型请求、工具、后台任务、定时器、事件订阅和待回答提问。
+   * 不删除会话。日志保留。
+   * @returns {Promise<boolean>} 是否确实停止了活动。
+   */
+  async stop(reason = '用户停止') {
+    if (this.stopping) return false;
+    const hadRun = this.active;
+    const hadJobs = this.jobs.size > 0;
+    const hadQuestion = this.pendingQuestion !== undefined;
+    const hadSubscription = this.eventHub.status(this.id).status === 'active';
+    if (!hadRun && !hadJobs && !hadQuestion && !hadSubscription) return false;
+
+    this.stopping = true;
+    this.stopRequested = true;
+    this.pendingWake = 0;
+    this.abortController?.abort(abortError());
+    if (this.pendingQuestion !== undefined) {
+      const pending = this.pendingQuestion;
+      this.#closeQuestion(pending);
+      pending.settled = true;
+      pending.reject(abortError());
+    }
+    const jobs = [...this.jobs.values()];
+    for (const job of jobs) job.controller.abort(abortError());
+    await Promise.allSettled(jobs.map((job) => job.promise));
+    await this.eventHub.stopSession(this.id, reason, false);
+    if (this.activePromise !== undefined) await this.activePromise.catch(() => {});
+
+    const isUserStop = reason === '用户停止';
+    this.log.appendContext(
+      { kind: 'runtime', event: 'stopped', reason },
+      [{
+        type: 'text',
+        text: isUserStop
+          ? '用户停止了会话当前活动。正在进行的模型请求、后台任务、定时器、事件订阅和待回答提问已停止，已经发生的游戏动作不会撤销。需要继续时再发送新的消息；事件订阅需要重新建立。'
+          : `程序正在关闭（${reason}），会话当前活动已停止；未完成的模型请求、后台任务、定时器、事件订阅和待回答提问不会恢复。已经发生的游戏动作不会撤销。`,
+      }],
+    );
+    this.lastError = undefined;
+    this.stopRequested = false;
+    this.stopping = false;
+    this.streamId = undefined;
+    this.#setStatus('idle');
+    return true;
+  }
+
+  /**
+   * 当前运行快照。会话文件仍是权威记录。
+   * @returns {object} 快照。
+   */
+  snapshot() {
+    const subscription = this.eventHub.status(this.id);
+    const status = this.pendingQuestion !== undefined
+      ? 'waiting_user'
+      : this.active
+        ? 'running'
+        : this.status === 'error'
+          ? 'error'
+          : 'idle';
+    return {
+      ...this.log.summary(),
+      systemPrompt: this.log.header.systemPrompt,
+      imagePolicy: this.log.header.imagePolicy === true,
+      entries: this.log.entries,
+      status,
+      running: this.active,
+      model: this.#modelInfo(),
+      question: this.pendingQuestion === undefined ? null : this.#publicQuestion(this.pendingQuestion),
+      jobs: this.#publicJobs(),
+      subscription: subscription.status === 'active' ? subscription : null,
+      eventListener: this.eventHub.listenerStatus(),
+    };
+  }
+
+  /**
+   * 设置事件订阅摘要，供页面状态显示。
+   * @param {object | undefined} summary 摘要。
+   */
+  setSubscription(summary) {
+    this.subscription = summary;
+    const current = this.eventHub.status(this.id);
+    this.emit('event', {
+      type: 'subscription',
+      subscription: current.status === 'active' ? current : null,
+    });
+  }
+
+  /** 清除事件订阅摘要。 */
+  clearSubscription() {
+    this.subscription = undefined;
+    this.emit('event', { type: 'subscription', subscription: null });
+  }
+
+  /** 关闭事件监听；由服务关闭时调用。 */
+  async dispose(reason = '服务关闭') {
+    await this.stop(reason);
+    this.log.off('append', this.onLogAppend);
+  }
+}

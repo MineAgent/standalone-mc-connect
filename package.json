@@ -1,0 +1,15 @@
+{
+  "name": "mineagent-mc-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "独立 Minecraft Agent：多模型配置、预设系统 prompt、OpenAI 兼容接口、持久会话 JSONL 日志、Minecraft HTTP/Lua/事件工具与本地网页。",
+  "license": "GPL-3.0-only",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server/main.js",
+    "test": "node --test 'test/**/*.test.js'"
+  }
+}
