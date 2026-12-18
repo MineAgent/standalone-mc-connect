@@ -8,5 +8,5 @@ data/
 .env.*
 !.env.example
 settings.json
-sessions/
+/sessions/
 *.jsonl
