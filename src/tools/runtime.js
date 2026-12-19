@@ -6,6 +6,7 @@ import { createLuaRequester } from '../lua/http.js';
 import { MAX_LUA_SCRIPT_CHARS, runLuaOnce } from '../lua/runtime.js';
 import { normalizeQuestions } from '../agent/questions.js';
 import { KNOWN_EVENT_TYPES } from '../events/types.js';
+import { CONVENIENCE_TOOLS_BY_NAME } from './convenience.js';
 
 /**
  * 工具参数错误。
@@ -63,7 +64,7 @@ function formatLuaOutcome(outcome) {
 }
 
 /**
- * 7 个内部工具的运行时。它们只由本程序自己的 Agent 调用。
+ * 27 个内部工具的运行时。它们只由本程序自己的 Agent 调用。
  */
 export class ToolRuntime {
   /**
@@ -96,6 +97,10 @@ export class ToolRuntime {
    */
   async execute(name, args, ctx) {
     const input = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    const convenience = CONVENIENCE_TOOLS_BY_NAME.get(name);
+    if (convenience !== undefined) {
+      return this.#executeConvenience(convenience, input, ctx);
+    }
     switch (name) {
       case 'mc_request':
         return this.#mcRequest(input, ctx);
@@ -114,6 +119,34 @@ export class ToolRuntime {
       default:
         throw new ToolArgumentError(`未知工具：${name}`);
     }
+  }
+
+  /**
+   * 执行一个便利工具。异步工具先校验参数，再提交任务。
+   * @param {object} spec 工具规格。
+   * @param {object} args 已确认是对象的参数。
+   * @param {{session: object, callId: string, signal: AbortSignal}} ctx 上下文。
+   * @returns {Promise<{content: object[], meta?: object}>} 工具结果。
+   */
+  async #executeConvenience(spec, args, ctx) {
+    spec.validate(args);
+    const saveImage = (bytes, mimeType) => ctx.session.log.saveImage(bytes, mimeType);
+    if (spec.async !== true) {
+      return spec.run(args, {
+        clients: this.clients,
+        signal: ctx.signal,
+        saveImage,
+      });
+    }
+    const job = ctx.session.startJob(spec.name, async (signal) => spec.run(args, {
+      clients: this.clients,
+      signal,
+      saveImage,
+    }));
+    return {
+      content: [{ type: 'text', text: `已提交 ${spec.name}（${job.id}），结果稍后作为消息送达。` }],
+      meta: { async: true, jobId: job.id, tool: spec.name },
+    };
   }
 
   /**
@@ -212,7 +245,10 @@ export class ToolRuntime {
     if (id.length === 0) throw new ToolArgumentError('id 不能为空。');
     if (id.length > 64) throw new ToolArgumentError('id 最多 64 个字符。');
     const stopped = await ctx.session.stopLuaJob(id);
-    if (!stopped) {
+    if (!stopped.stopped) {
+      if (stopped.reason === 'other') {
+        throw new ToolArgumentError(`任务 ${id} 是 ${stopped.name}，不是运行中的 mc_run_lua，不能用 mc_stop_lua 停止。`);
+      }
       throw new ToolArgumentError(`本会话没有运行中的 mc_run_lua（${id}）。`);
     }
     return { content: [{ type: 'text', text: `已停止 mc_run_lua（${id}）。其他脚本和事件订阅不受影响。` }] };

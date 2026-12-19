@@ -557,14 +557,15 @@ export class AgentSession extends EventEmitter {
   /**
    * 按 id 停止一次性 Lua。
    * @param {string} id 任务 id。
-   * @returns {Promise<boolean>} 是否找到并停止。
+   * @returns {Promise<{stopped: boolean, reason?: 'missing'|'other', name?: string}>} 停止结果。
    */
   async stopLuaJob(id) {
     const job = this.jobs.get(id);
-    if (job === undefined || job.name !== 'mc_run_lua') return false;
+    if (job === undefined) return { stopped: false, reason: 'missing' };
+    if (job.name !== 'mc_run_lua') return { stopped: false, reason: 'other', name: job.name };
     job.controller.abort(abortError());
     await job.promise.catch(() => {});
-    return true;
+    return { stopped: true, name: job.name };
   }
 
   /**

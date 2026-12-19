@@ -2,6 +2,7 @@
 // Copyright (C) 2026 MineAgent
 
 import { KNOWN_EVENT_TYPES } from '../events/types.js';
+import { CONVENIENCE_TOOLS_BY_NAME } from './convenience.js';
 
 const NO_ARGS = { type: 'object', properties: {}, additionalProperties: false };
 
@@ -16,16 +17,68 @@ mode:"common"（默认）把匹配事件合并后作为上下文消息送到当�
 action:"start" 开始订阅；action:"status" 查询；action:"stop" 结束当前订阅并终止高级 Lua。用户关闭全局事件开关时订阅会被结束；没有订阅时监听端口会释放。`;
 
 /**
- * 本版本的 7 个模型可见工具。会话头会保存这些定义的快照。
+ * 把一个便利工具规格转成模型可见定义。
+ * @param {string} name 工具名。
+ * @returns {object} 工具定义。
+ */
+function convenienceDefinition(name) {
+  const spec = CONVENIENCE_TOOLS_BY_NAME.get(name);
+  if (spec === undefined) throw new Error(`缺少便利工具规格：${name}`);
+  return {
+    name: spec.name,
+    description: spec.description,
+    parameters: spec.parameters,
+  };
+}
+
+/**
+ * 本版本的 27 个模型可见工具。会话头会保存这些定义的快照。
  * @returns {object[]} 工具定义列表。
  */
 export function buildToolDefinitions() {
   return [
+    convenienceDefinition('mc_status'),
+    convenienceDefinition('mc_help'),
+    convenienceDefinition('mc_player'),
+    convenienceDefinition('mc_inventory'),
+    convenienceDefinition('mc_world'),
+    convenienceDefinition('mc_chat'),
+    convenienceDefinition('mc_screenshot'),
+    convenienceDefinition('mc_cursor'),
+    convenienceDefinition('mc_control'),
+    {
+      name: 'wait',
+      description: '异步定时提醒，不阻塞当前回合并立即返回；到点后发一条“等待时间到了”的消息。它不会暂停游戏。同一会话同时只能有一个未到点的 wait。',
+      parameters: {
+        type: 'object',
+        properties: {
+          waitMs: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 90_000,
+            description: '等待时长（毫秒），1–90000。',
+          },
+        },
+        required: ['waitMs'],
+        additionalProperties: false,
+      },
+    },
+    convenienceDefinition('mc_craft'),
+    convenienceDefinition('mc_hotbar'),
+    convenienceDefinition('mc_furnace'),
+    convenienceDefinition('mc_chest'),
+    convenienceDefinition('mc_look'),
+    convenienceDefinition('mc_eat'),
+    convenienceDefinition('mc_mine'),
+    convenienceDefinition('mc_place'),
+    convenienceDefinition('mc_interact'),
+    convenienceDefinition('mc_baritone'),
+    convenienceDefinition('mc_killaura'),
     {
       name: 'mc_request',
-      description: `向本机 Minecraft 共享 HTTP 服务（默认 http://127.0.0.1:3420）发起一个通用请求。endpoint 必须是以 / 开头的相对路径，不能写完整 URL。调用立即返回受理回执/任务 id，响应或错误稍后作为消息送达。
+      description: `向本机 Minecraft 共享 HTTP 服务（默认 http://127.0.0.1:3420）发起一个通用请求。没有专用工具或需要高级用法时使用；已有专用工具时优先用专用工具。endpoint 必须是以 / 开头的相对路径，不能写完整 URL。调用立即返回受理回执/任务 id，响应或错误稍后作为消息送达。
 
-这是操作和观察游戏的主要方式：/ctl 控制按键、鼠标、视角、聊天、打字、截图；/aif 读取玩家、背包、世界和聊天；/op 做合成、熔炉、箱子、快捷栏、转向、进食、挖掘、放置、交互；/bt 发 Baritone 命令；/ka 控制 Kill Aura。端点说明可以用 GET "/"、"/ctl/"、"/aif/"、"/op/"、"/bt/"、"/ka/" 取得。
+专用工具覆盖：/ctl 控制按键、鼠标、视角、聊天、打字、截图；/aif 读取玩家、背包、世界和聊天；/op 做合成、熔炉、箱子、快捷栏、转向、进食、挖掘、放置、交互；/bt 发 Baritone 命令；/ka 控制 Kill Aura。端点说明可以用 GET "/"、"/ctl/"、"/aif/"、"/op/"、"/bt/"、"/ka/" 取得，也可以用 mc_help。
 
 非 2xx 会返回状态码和模组原文。responseType:"auto" 会按 content-type 识别图片并保存为图片结果；"image" 强制按图片处理；"base64" 返回原始字节的 base64；"text" 强制文本。`,
       parameters: {
@@ -82,7 +135,7 @@ export function buildToolDefinitions() {
     },
     {
       name: 'mc_stop_lua',
-      description: '按任务 id 停止本会话中仍在运行的一次性 mc_run_lua。只能停止 mc_run_lua，不能停止 wait 或事件订阅；未知或已结束的 id 会报错。',
+      description: '按任务 id 停止本会话中仍在运行的一次性 mc_run_lua。只能停止 mc_run_lua，不能停止 wait、mc_control、mc_eat、mc_mine 或事件订阅；未知或已结束的 id 会报错。',
       parameters: {
         type: 'object',
         properties: {
@@ -93,23 +146,6 @@ export function buildToolDefinitions() {
           },
         },
         required: ['id'],
-        additionalProperties: false,
-      },
-    },
-    {
-      name: 'wait',
-      description: '异步定时提醒，不阻塞当前回合并立即返回；到点后发一条“等待时间到了”的消息。它不会暂停游戏。同一会话同时只能有一个未到点的 wait。',
-      parameters: {
-        type: 'object',
-        properties: {
-          waitMs: {
-            type: 'integer',
-            minimum: 1,
-            maximum: 90_000,
-            description: '等待时长（毫秒），1–90000。',
-          },
-        },
-        required: ['waitMs'],
         additionalProperties: false,
       },
     },

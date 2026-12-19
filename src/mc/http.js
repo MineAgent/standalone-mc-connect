@@ -76,6 +76,49 @@ export class McClients {
 }
 
 /**
+ * 读取一次请求的原始响应；非 2xx 和超出上限都会抛给模型可读的错误。
+ * @param {McClients} client 客户端。
+ * @param {string} path 相对路径。
+ * @param {object} [options] 同 McClients.raw，另有 maxBytes。
+ * @returns {Promise<{response: Response, bytes: Buffer, contentType: string}>} 响应内容。
+ */
+export async function requestBytes(client, path, options = {}) {
+  const { maxBytes, ...rawOptions } = options;
+  const response = await client.raw(path, rawOptions);
+  const declaredLength = Number(response.headers.get('content-length'));
+  if (maxBytes !== undefined && Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    throw new McError(`响应过大（${declaredLength} 字节，上限 ${maxBytes}）。`);
+  }
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (maxBytes !== undefined && bytes.length > maxBytes) {
+    throw new McError(`响应过大（${bytes.length} 字节，上限 ${maxBytes}）。`);
+  }
+  const contentType = (response.headers.get('content-type') ?? '').trim();
+  if (!response.ok) {
+    const statusLine = `HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`;
+    const hint = STATUS_HINT[response.status] ?? '';
+    const detail = bytes.toString('utf8').trim();
+    const lines = [`${statusLine}${hint ? ` ${hint}` : ''}`];
+    if (contentType.length > 0) lines.push(`content-type: ${contentType}`);
+    lines.push('', detail.length > 0 ? detail : '(空响应)');
+    throw new McError(lines.join('\n'));
+  }
+  return { response, bytes, contentType };
+}
+
+/**
+ * 读取一次请求的 UTF-8 文本响应。
+ * @param {McClients} client 客户端。
+ * @param {string} path 相对路径。
+ * @param {object} [options] 同 McClients.raw，另有 maxBytes。
+ * @returns {Promise<string>} 响应文本。
+ */
+export async function requestText(client, path, options = {}) {
+  const { bytes } = await requestBytes(client, path, options);
+  return bytes.toString('utf8');
+}
+
+/**
  * 解析请求头数组。
  * @param {unknown} lines 输入。
  * @returns {Record<string,string>} 头。
@@ -145,30 +188,14 @@ export function prepareRequest(args) {
  * @returns {Promise<{content: object[]}>} 工具内容块。
  */
 export async function executeRequest(client, request, signal, saveImage) {
-  const response = await client.raw(request.path, {
+  const { response, bytes, contentType: type } = await requestBytes(client, request.path, {
     method: request.method,
     body: request.body,
     headers: request.headers,
     signal,
+    maxBytes: MAX_RESPONSE_BYTES,
   });
-  const declaredLength = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
-    throw new McError(`响应过大（${declaredLength} 字节，上限 ${MAX_RESPONSE_BYTES}）。`);
-  }
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > MAX_RESPONSE_BYTES) {
-    throw new McError(`响应过大（${bytes.length} 字节，上限 ${MAX_RESPONSE_BYTES}）。`);
-  }
-  const type = (response.headers.get('content-type') ?? '').trim();
   const statusLine = `HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`;
-  if (!response.ok) {
-    const hint = STATUS_HINT[response.status] ?? '';
-    const detail = bytes.toString('utf8').trim();
-    const lines = [`${statusLine}${hint ? ` ${hint}` : ''}`];
-    if (type.length > 0) lines.push(`content-type: ${type}`);
-    lines.push('', detail.length > 0 ? detail : '(空响应)');
-    throw new McError(lines.join('\n'));
-  }
   const normalizedType = type.toLowerCase();
   const isImage = normalizedType.startsWith('image/');
   if (request.responseType === 'image' && !isImage) {
