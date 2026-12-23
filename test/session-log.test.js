@@ -246,3 +246,36 @@ test('已经正常停止或正常收到完成结果的任务不算重启丢失',
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+
+test('重启时把未提交的 pending_input 按顺序补成正式消息，已提交或已丢弃的不重复补', () => {
+  const root = tempDir();
+  try {
+    const log = SessionLog.create(root, { systemPrompt: 'S', tools: TOOLS });
+    log.appendUserMessage('消息1');
+    const pendingA = log.appendPendingUserMessage('消息2');
+    const pendingB = log.appendPendingContext({ kind: 'mc-event' }, [{ type: 'text', text: '事件上下文' }]);
+    const pendingCommitted = log.appendPendingUserMessage('已经提交');
+    log.appendUserMessage('已经提交', { pendingId: pendingCommitted.id });
+    const pendingDiscarded = log.appendPendingUserMessage('已经丢弃');
+    log.appendPendingDiscarded([pendingDiscarded.id], '用户停止');
+
+    const loaded = SessionLog.load(log.dir);
+    assert.equal(loaded.repaired, 2);
+    const recoveredUser = loaded.entries.find((entry) => entry.type === 'user_message' && entry.pendingId === pendingA.id);
+    const recoveredContext = loaded.entries.find((entry) => entry.type === 'context_message' && entry.pendingId === pendingB.id);
+    assert.equal(recoveredUser.content[0].text, '消息2');
+    assert.equal(recoveredContext.content[0].text, '事件上下文');
+    assert.ok(loaded.entries.indexOf(recoveredUser) < loaded.entries.indexOf(recoveredContext));
+    assert.equal(loaded.entries.filter((entry) => entry.pendingId === pendingCommitted.id).length, 1);
+    assert.equal(loaded.entries.some((entry) => entry.pendingId === pendingDiscarded.id), false);
+    assert.equal(loaded.entries.some((entry) => entry.type === 'user_message' && entry.content[0]?.text === '已经丢弃'), false);
+
+    const reloaded = SessionLog.load(log.dir);
+    assert.equal(reloaded.repaired, 0);
+    assert.equal(reloaded.entries.filter((entry) => entry.pendingId === pendingA.id).length, 1);
+    assert.equal(reloaded.entries.filter((entry) => entry.pendingId === pendingB.id).length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

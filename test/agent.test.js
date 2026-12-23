@@ -362,3 +362,130 @@ test('助手给出最终回答后又有异步消息到达时，下一轮请求�
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+
+test('运行中收到的用户消息和订阅事件先记 pending_input，当前步骤结束后按顺序提交', async () => {
+  const root = tempRoot();
+  try {
+    let calls = 0;
+    let session;
+    let pendingUser;
+    let pendingContext;
+    const seen = [];
+    const llmCall = async ({ messages, onText }) => {
+      calls += 1;
+      seen.push(structuredClone(messages));
+      if (calls === 1) {
+        assert.equal(messages.at(-1).content, '消息1');
+        pendingUser = session.sendUserMessage('消息2');
+        pendingContext = session.injectContext(
+          { kind: 'mc-event', subscriptionId: 'sub-1' },
+          [{ type: 'text', text: '订阅事件上下文' }],
+        );
+        assert.equal(pendingUser.type, 'pending_input');
+        assert.equal(pendingUser.kind, 'user');
+        assert.equal(pendingContext.type, 'pending_input');
+        assert.equal(pendingContext.kind, 'context');
+        // 当前请求在消息2和事件到达前已发出，不能把它们塞进这次上下文。
+        assert.equal(messages.some((message) => message.content === '消息2'), false);
+        onText('先调用工具');
+        return {
+          content: '先调用工具',
+          reasoning: '步骤思考',
+          toolCalls: [{ id: 'call-steer', name: 'wait', arguments: '{"waitMs":1}' }],
+        };
+      }
+      assert.equal(calls, 2);
+      assert.deepEqual(messages.slice(-4).map((message) => message.role), [
+        'assistant',
+        'tool',
+        'user',
+        'user',
+      ]);
+      assert.equal(messages.at(-2).content, '消息2');
+      assert.equal(messages.at(-1).content, '订阅事件上下文');
+      assert.equal(messages.at(-4).reasoning_content, '步骤思考');
+      return { content: '完成', reasoning: '', toolCalls: [] };
+    };
+    const tools = {
+      async execute(name, args, ctx) {
+        assert.equal(name, 'wait');
+        assert.equal(ctx.callId, 'call-steer');
+        return { content: [{ type: 'text', text: '工具结果' }] };
+      },
+    };
+    const made = makeSession({ root, llmCall, tools });
+    session = made.session;
+    const first = session.sendUserMessage('消息1');
+    assert.equal(first.type, 'user_message');
+    await session.activePromise;
+    assert.equal(calls, 2);
+    assert.equal(session.status, 'idle');
+
+    const entries = made.log.entries;
+    const pendingUserIndex = entries.findIndex((entry) => entry.type === 'pending_input' && entry.kind === 'user');
+    const pendingContextIndex = entries.findIndex((entry) => entry.type === 'pending_input' && entry.kind === 'context');
+    const assistantIndex = entries.findIndex((entry) => entry.type === 'assistant_message');
+    const toolResultIndex = entries.findIndex((entry) => entry.type === 'tool_result');
+    const committedUserIndex = entries.findIndex((entry) => entry.type === 'user_message' && entry.pendingId === pendingUser.id);
+    const committedContextIndex = entries.findIndex((entry) => entry.type === 'context_message' && entry.pendingId === pendingContext.id);
+    assert.ok(pendingUserIndex >= 0 && pendingContextIndex > pendingUserIndex);
+    assert.ok(assistantIndex > pendingContextIndex);
+    assert.ok(toolResultIndex > assistantIndex);
+    assert.ok(committedUserIndex > toolResultIndex);
+    assert.ok(committedContextIndex > committedUserIndex);
+    assert.equal(entries[committedUserIndex].content[0].text, '消息2');
+    assert.equal(entries[committedContextIndex].source.kind, 'mc-event');
+
+    const started = entries.filter((entry) => entry.type === 'assistant_started');
+    assert.equal(started.length, 2);
+    assert.equal(started[0].model, 'fake-model');
+    assert.equal(entries.filter((entry) => entry.type === 'assistant_finished').length, 0);
+    assert.equal(entries.filter((entry) => entry.type === 'assistant_message')[0].streamId, started[0].streamId);
+    // 发给模型的第二次请求来自正式记录顺序，不包含 pending_input 生命周期记录。
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].length, 2);
+    assert.deepEqual(seen[1].slice(1).map((message) => message.role), ['user', 'assistant', 'tool', 'user', 'user']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('停止时丢弃尚未提交的待处理输入，并记录取消的助手步骤结束', async () => {
+  const root = tempRoot();
+  try {
+    let releaseStarted;
+    const started = new Promise((resolve) => { releaseStarted = resolve; });
+    let session;
+    const llmCall = async ({ signal }) => {
+      releaseStarted();
+      await new Promise((_resolve, reject) => {
+        const abort = () => reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+      });
+      return { content: 'never', reasoning: '', toolCalls: [] };
+    };
+    const made = makeSession({
+      root,
+      llmCall,
+      tools: { execute: async () => ({ content: [] }) },
+    });
+    session = made.session;
+    session.sendUserMessage('消息1');
+    await started;
+    const pending = session.sendUserMessage('等待中被停止');
+    assert.equal(pending.type, 'pending_input');
+    await session.stop();
+    const entries = made.log.entries;
+    assert.equal(entries.some((entry) => entry.type === 'user_message' && entry.content[0]?.text === '等待中被停止'), false);
+    const discarded = entries.find((entry) => entry.type === 'pending_discarded');
+    assert.deepEqual(discarded.pendingIds, [pending.id]);
+    const finished = entries.find((entry) => entry.type === 'assistant_finished');
+    assert.equal(finished.status, 'aborted');
+    assert.equal(entries.some((entry) => entry.type === 'run_finished' && entry.status === 'stopped'), true);
+    assert.match(entries.at(-1).content[0].text, /用户停止了会话当前活动/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

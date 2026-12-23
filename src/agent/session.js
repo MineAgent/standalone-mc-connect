@@ -115,7 +115,7 @@ export class AgentSession extends EventEmitter {
     this.active = false;
     this.activePromise = undefined;
     this.abortController = undefined;
-    this.pendingWake = 0;
+    this.pendingInputs = [];
     this.stopping = false;
     this.stopRequested = false;
     this.status = 'idle';
@@ -179,10 +179,9 @@ export class AgentSession extends EventEmitter {
   }
 
   /**
-   * 把新输入标记为待处理并唤醒运行。
+   * 没有运行中任务时启动一次 Agent 运行。
    */
   #wake() {
-    this.pendingWake += 1;
     this.kick();
   }
 
@@ -190,7 +189,7 @@ export class AgentSession extends EventEmitter {
    * 没有运行中任务时启动一次 Agent 运行。
    */
   kick() {
-    if (this.stopping || this.active || this.pendingWake <= 0) return;
+    if (this.stopping || this.active) return;
     const controller = new AbortController();
     this.active = true;
     this.abortController = controller;
@@ -214,15 +213,57 @@ export class AgentSession extends EventEmitter {
         } else {
           this.#setStatus('idle');
         }
-        if (
-          previousStatus === 'finished'
-          && !this.stopping
-          && !this.stopRequested
-          && this.pendingWake > 0
-        ) {
-          this.kick();
-        }
       });
+  }
+
+  /**
+   * 提交运行中收到的待处理输入，按到达顺序追加为正式消息。
+   * @returns {number} 提交条数。
+   */
+  #commitPending() {
+    let committed = 0;
+    while (this.pendingInputs.length > 0) {
+      const item = this.pendingInputs[0];
+      if (item.kind === 'user') {
+        this.log.appendUserMessage(contentText(item.content), { pendingId: item.id });
+      } else {
+        this.log.appendContext(item.source, item.content, { pendingId: item.id });
+      }
+      this.pendingInputs.shift();
+      committed += 1;
+    }
+    return committed;
+  }
+
+  /**
+   * 停止时丢弃尚未提交的待处理输入，并在日志中留下丢弃标记。
+   * @param {string} reason 原因。
+   */
+  #discardPending(reason) {
+    const pendingIds = this.pendingInputs.map((item) => item.id);
+    this.pendingInputs = [];
+    if (pendingIds.length > 0) this.log.appendPendingDiscarded(pendingIds, reason);
+  }
+
+  /**
+   * 记录一次未正常完成的助手步骤结束状态。
+   * @param {string} streamId 流 id。
+   * @param {string} runId 运行 id。
+   * @param {'aborted'|'error'} status 状态。
+   * @param {string} [message] 错误说明。
+   */
+  #appendAssistantFinished(streamId, runId, status, message) {
+    try {
+      this.log.append({
+        type: 'assistant_finished',
+        streamId,
+        runId,
+        status,
+        ...(message === undefined ? {} : { message }),
+      });
+    } catch (error) {
+      this.logger?.warn?.(`记录助手结束状态失败：${errorText(error)}`);
+    }
   }
 
   /**
@@ -250,8 +291,8 @@ export class AgentSession extends EventEmitter {
     this.lastRunStatus = undefined;
     try {
       this.log.append({ type: 'run_started', runId });
+      if (!this.stopping) this.#commitPending();
       while (!signal.aborted) {
-        this.pendingWake = 0;
         const model = this.#usableModel();
         const context = buildModelContext(this.log, {
           imagesEnabled: this.log.header.imagePolicy === true,
@@ -259,6 +300,12 @@ export class AgentSession extends EventEmitter {
         });
         const streamId = randomUUID();
         this.streamId = streamId;
+        this.log.append({
+          type: 'assistant_started',
+          streamId,
+          runId,
+          model: model.model,
+        });
         this.emit('event', { type: 'assistant_start', streamId });
         let result;
         try {
@@ -275,25 +322,40 @@ export class AgentSession extends EventEmitter {
             },
           });
         } catch (error) {
+          const aborted = signal.aborted || isAbortError(error);
+          this.streamId = undefined;
+          this.#appendAssistantFinished(
+            streamId,
+            runId,
+            aborted ? 'aborted' : 'error',
+            aborted ? undefined : errorText(error),
+          );
           this.emit('event', { type: 'assistant_abort', streamId });
-          if (signal.aborted || isAbortError(error)) {
+          if (aborted) {
             status = 'stopped';
             break;
           }
           throw error;
         }
-        this.streamId = undefined;
         if (signal.aborted) {
+          this.streamId = undefined;
+          this.#appendAssistantFinished(streamId, runId, 'aborted');
           this.emit('event', { type: 'assistant_abort', streamId });
           status = 'stopped';
           break;
         }
         if ((result.content?.length ?? 0) === 0 && result.toolCalls.length === 0) {
-          throw new SessionError('模型返回了空响应，没有文本也没有工具调用。', 502);
+          this.streamId = undefined;
+          const message = '模型返回了空响应，没有文本也没有工具调用。';
+          this.#appendAssistantFinished(streamId, runId, 'error', message);
+          this.emit('event', { type: 'assistant_abort', streamId });
+          throw new SessionError(message, 502);
         }
+        this.streamId = undefined;
         const assistantEntry = this.log.append({
           type: 'assistant_message',
           id: randomUUID(),
+          streamId,
           content: result.content.length > 0 ? [{ type: 'text', text: result.content }] : [],
           tool_calls: result.toolCalls.map((call) => ({
             id: call.id,
@@ -303,14 +365,18 @@ export class AgentSession extends EventEmitter {
           ...(result.reasoning.length > 0 ? { reasoning: result.reasoning } : {}),
           model: model.model,
         });
-        if (result.toolCalls.length === 0) {
-          if (this.pendingWake > 0) continue;
-          status = 'finished';
+        let aborted = false;
+        if (result.toolCalls.length > 0) {
+          aborted = await this.#executeToolCalls(assistantEntry, signal);
+        }
+        if (aborted || signal.aborted || this.stopping) {
+          status = 'stopped';
           break;
         }
-        const aborted = await this.#executeToolCalls(assistantEntry, signal);
-        if (aborted || signal.aborted) {
-          status = 'stopped';
+        // 当前步骤的助手消息和全部工具结果写完后，再按到达顺序提交待处理输入。
+        const committed = this.#commitPending();
+        if (result.toolCalls.length === 0 && committed === 0) {
+          status = 'finished';
           break;
         }
       }
@@ -330,6 +396,14 @@ export class AgentSession extends EventEmitter {
         this.emit('event', { type: 'error', message });
       }
     } finally {
+      // 异常退出时也要把已经收到、还没到步骤边界提交的输入写入历史，避免滞留或倒序。
+      if (!this.stopping && !this.stopRequested && this.pendingInputs.length > 0) {
+        try {
+          this.#commitPending();
+        } catch (error) {
+          this.logger?.warn?.(`提交待处理输入失败：${errorText(error)}`);
+        }
+      }
       this.lastRunStatus = status;
       try {
         this.log.append({ type: 'run_finished', runId, status });
@@ -432,6 +506,15 @@ export class AgentSession extends EventEmitter {
     }
     if (text.length > 32_000) throw new SessionError('消息不能超过 32000 字符。', 400);
     this.#usableModel();
+    if (this.active) {
+      const pending = this.log.appendPendingUserMessage(text);
+      this.pendingInputs.push({
+        id: pending.id,
+        kind: 'user',
+        content: pending.content,
+      });
+      return pending;
+    }
     const entry = this.log.appendUserMessage(text);
     this.#wake();
     return entry;
@@ -445,6 +528,16 @@ export class AgentSession extends EventEmitter {
    * @returns {object} 记录。
    */
   injectContext(source, content, options = {}) {
+    if (this.active) {
+      const pending = this.log.appendPendingContext(source, content);
+      this.pendingInputs.push({
+        id: pending.id,
+        kind: 'context',
+        source,
+        content,
+      });
+      return pending;
+    }
     const entry = this.log.appendContext(source, content);
     if (options.wake !== false) this.#wake();
     return entry;
@@ -682,7 +775,6 @@ export class AgentSession extends EventEmitter {
 
     this.stopping = true;
     this.stopRequested = true;
-    this.pendingWake = 0;
     this.abortController?.abort(abortError());
     if (this.pendingQuestion !== undefined) {
       const pending = this.pendingQuestion;
@@ -695,6 +787,7 @@ export class AgentSession extends EventEmitter {
     await Promise.allSettled(jobs.map((job) => job.promise));
     await this.eventHub.stopSession(this.id, reason, false);
     if (this.activePromise !== undefined) await this.activePromise.catch(() => {});
+    this.#discardPending(reason);
 
     const isUserStop = reason === '用户停止';
     this.log.appendContext(

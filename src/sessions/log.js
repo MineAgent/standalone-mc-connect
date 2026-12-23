@@ -193,11 +193,48 @@ export class SessionLog extends EventEmitter {
     }
 
     const log = new SessionLog({ dir, file, header, entries });
-    const repaired = log.repairInterruptedCalls();
+    let repaired = log.repairInterruptedCalls();
+    // 进程在提交步骤边界前退出时，已收到的待提交输入仍按原顺序补成正式消息。
+    repaired += log.repairPendingInputs();
     log.repairInterruptedRuns();
     log.repairLostRuntime();
     log.repaired = repaired;
     return log;
+  }
+
+  /**
+   * 把上次进程退出时尚未提交的待处理输入补成正式消息，避免丢失。
+   * 已提交或已因停止而丢弃的 pending_input 不重复处理。
+   * @returns {number} 补记数量。
+   */
+  repairPendingInputs() {
+    const resolved = new Set();
+    for (const entry of this.entries) {
+      if (entry.type === 'pending_input' && typeof entry.id === 'string') continue;
+      if (typeof entry.pendingId === 'string') resolved.add(entry.pendingId);
+      if (entry.type === 'pending_discarded' && Array.isArray(entry.pendingIds)) {
+        for (const id of entry.pendingIds) if (typeof id === 'string') resolved.add(id);
+      }
+    }
+    let repaired = 0;
+    for (const entry of [...this.entries]) {
+      if (entry.type !== 'pending_input' || typeof entry.id !== 'string' || resolved.has(entry.id)) continue;
+      const content = Array.isArray(entry.content) ? entry.content : [];
+      if (entry.kind === 'user') {
+        const text = content
+          .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+          .map((block) => block.text)
+          .join('\n');
+        this.appendUserMessage(text, { pendingId: entry.id });
+      } else if (entry.kind === 'context') {
+        this.appendContext(entry.source ?? { kind: 'unknown' }, content, { pendingId: entry.id });
+      } else {
+        continue;
+      }
+      resolved.add(entry.id);
+      repaired += 1;
+    }
+    return repaired;
   }
 
   /**
@@ -338,9 +375,10 @@ export class SessionLog extends EventEmitter {
   /**
    * 用户消息落盘。首条用户消息在没有指定标题时生成一个纯文本短标题。
    * @param {string} text 文本。
+   * @param {{pendingId?: string}} [options] 由待提交输入提交时关联的原记录 id。
    * @returns {object} 记录。
    */
-  appendUserMessage(text) {
+  appendUserMessage(text, options = {}) {
     if (this.titleAuto && this.title.length === 0) {
       const clean = text.replace(/\s+/g, ' ').trim().slice(0, 28);
       this.append({ type: 'session_renamed', title: clean || '新会话', auto: true });
@@ -348,7 +386,52 @@ export class SessionLog extends EventEmitter {
     return this.append({
       type: 'user_message',
       id: randomUUID(),
+      ...(typeof options.pendingId === 'string' ? { pendingId: options.pendingId } : {}),
       content: [{ type: 'text', text }],
+    });
+  }
+
+  /**
+   * 记录一条运行中收到的用户消息，等待当前步骤结束后正式提交。
+   * @param {string} text 文本。
+   * @returns {object} 记录。
+   */
+  appendPendingUserMessage(text) {
+    return this.append({
+      type: 'pending_input',
+      id: randomUUID(),
+      kind: 'user',
+      content: [{ type: 'text', text }],
+    });
+  }
+
+  /**
+   * 记录一条运行中收到的上下文，等待当前步骤结束后正式注入。
+   * @param {object} source 来源说明。
+   * @param {object[]} content 内容块。
+   * @returns {object} 记录。
+   */
+  appendPendingContext(source, content) {
+    return this.append({
+      type: 'pending_input',
+      id: randomUUID(),
+      kind: 'context',
+      source,
+      content,
+    });
+  }
+
+  /**
+   * 记录被停止操作丢弃的待提交输入，避免重启恢复时重新提交。
+   * @param {string[]} pendingIds 被丢弃的待提交记录 id。
+   * @param {string} reason 原因。
+   * @returns {object} 记录。
+   */
+  appendPendingDiscarded(pendingIds, reason) {
+    return this.append({
+      type: 'pending_discarded',
+      pendingIds,
+      reason,
     });
   }
 
@@ -356,12 +439,14 @@ export class SessionLog extends EventEmitter {
    * 注入一条由事件、异步结果或运行状态产生的上下文消息。
    * @param {object} source 来源说明。
    * @param {object[]} content 内容块。
+   * @param {{pendingId?: string}} [options] 由待提交输入提交时关联的原记录 id。
    * @returns {object} 记录。
    */
-  appendContext(source, content) {
+  appendContext(source, content, options = {}) {
     return this.append({
       type: 'context_message',
       id: randomUUID(),
+      ...(typeof options.pendingId === 'string' ? { pendingId: options.pendingId } : {}),
       source,
       content,
     });

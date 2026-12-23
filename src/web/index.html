@@ -47,6 +47,7 @@
 
     <section id="question-panel" class="question-panel" aria-label="助手正在询问" hidden></section>
     <footer id="composer-area" class="composer-area">
+      <div id="pending-inputs" class="pending-inputs" hidden></div>
       <div id="activity-detail" class="activity-detail" hidden></div>
       <form id="message-form" class="composer"><label class="sr-only" for="message-input">给助手发送消息</label><textarea id="message-input" rows="2" placeholder="描述你的目标，或告诉助手接下来做什么…" disabled></textarea><div class="composer-bottom"><span id="composer-hint" class="muted">Enter 发送 · Shift + Enter 换行</span><div class="composer-actions"><button id="stop-run" class="button stop" type="button" hidden>■ 停止</button><button id="send-message" class="button primary" type="submit" disabled>发送 ↑</button></div></div></form>
       <p class="footer-note">在当前会话中协作 · 游戏事件和异步结果会单独标注来源</p>

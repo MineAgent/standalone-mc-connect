@@ -193,3 +193,19 @@ dialog{padding:16px 14px}
 }
 
 @media(min-width:761px){body.sidebar-collapsed .sidebar{display:none}}
+
+/* Steer pending inputs shown above composer, distinct from committed chat records. */
+.pending-inputs{max-width:880px;margin:0 auto 8px;display:flex;flex-direction:column;gap:6px}
+.pending-input{border:1px dashed #d3d3d3;border-radius:9px;padding:7px 10px;background:#f6f6f6;font-size:11px;color:#626262}
+.pending-user{border-color:var(--bubble-border);background:#fdf3f2}
+.pending-context{border-color:#e4d7b7;background:#fbf7ee}
+.pending-input-header{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin-bottom:3px}
+.pending-input-label{font-size:10px;font-weight:650;color:#555555}
+.pending-input-timing{font-size:9px;color:#929292;margin-left:auto}
+.pending-input-content .content-text{font-size:11px;line-height:1.7;margin:0;color:#5c5c5c;display:inline}
+.pending-input-content{overflow-wrap:anywhere;max-height:88px;overflow:auto}
+html[data-theme="dark"] .pending-input{background:#222222;border-color:#3a3a3a;color:#bcbcbc}
+html[data-theme="dark"] .pending-user{background:#2a2020;border-color:#5c4040}
+html[data-theme="dark"] .pending-context{background:#29251c;border-color:#4c422c}
+html[data-theme="dark"] .pending-input-label{color:#d0d0d0}
+html[data-theme="dark"] .pending-input-content .content-text{color:#bcbcbc}

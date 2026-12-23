@@ -5,7 +5,6 @@ const $ = (id) => document.getElementById(id);
 const state = {
   sessions: [], selectedId: null, snapshot: null, status: null, settings: null,
   source: null, selectionVersion: 0, streams: new Map(),
-  queuedBehind: new Map(), entryOrder: new Map(),
   drafts: new Map(), sending: new Set(), stopping: new Set(),
   questionPending: new Set(), answeredQuestions: new Set(),
   renderedQuestion: null, creating: false, saving: false, modelBusy: false,
@@ -24,12 +23,6 @@ function node(tag, className, text) {
   if (className) element.className = className;
   if (text !== undefined && text !== null) element.textContent = String(text);
   return element;
-}
-
-function entryKey(entry) {
-  if (entry?.seq !== undefined) return `s:${entry.seq}`;
-  if (entry?.id !== undefined) return `i:${entry.id}`;
-  return '';
 }
 
 function timeText(value, full = false) {
@@ -331,7 +324,6 @@ function applySnapshot(snapshot) {
   if (!snapshot || snapshot.id !== state.selectedId) return;
   state.snapshot = { ...snapshot, entries: Array.isArray(snapshot.entries) ? [...snapshot.entries] : [] };
   state.streams.clear();
-  state.queuedBehind.clear();
   renderStreams();
   updateSummary(state.snapshot);
   renderCurrentSession();
@@ -346,8 +338,6 @@ async function selectSession(id, initialSnapshot) {
   state.selectedId = id;
   state.snapshot = null;
   state.streams.clear();
-  state.queuedBehind.clear();
-  state.entryOrder.clear();
   state.renderedQuestion = null;
   state.nearBottom = true;
   $('scroll-bottom').hidden = true;
@@ -358,6 +348,10 @@ async function selectSession(id, initialSnapshot) {
   $('messages').replaceChildren(streamContainer);
   $('question-panel').replaceChildren();
   $('question-panel').hidden = true;
+  if ($('pending-inputs')) {
+    $('pending-inputs').replaceChildren();
+    $('pending-inputs').hidden = true;
+  }
   $('empty-state').hidden = false;
   $('empty-description').textContent = '正在读取会话记录…';
   $('empty-new-session').hidden = true;
@@ -436,13 +430,8 @@ function handleEvent(event) {
       break;
     }
     case 'assistant_abort':
-      if (event.streamId) {
-        state.streams.delete(event.streamId);
-        state.queuedBehind.delete(event.streamId);
-      } else {
-        state.streams.clear();
-        state.queuedBehind.clear();
-      }
+      if (event.streamId) state.streams.delete(event.streamId);
+      else state.streams.clear();
       renderStreams();
       if (event.message) notify(event.message, 'warning');
       break;
@@ -488,13 +477,6 @@ function addEntry(entry) {
   entries.push(entry);
   // seq is the persisted order, and also handles an HTTP response overtaking SSE.
   entries.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
-  if (entry.type === 'user_message' && state.streams.size) {
-    const streamId = [...state.streams.keys()].at(-1);
-    let queued = state.queuedBehind.get(streamId);
-    if (!queued) { queued = new Set(); state.queuedBehind.set(streamId, queued); }
-    const key = entryKey(entry);
-    if (key) queued.add(key);
-  }
   state.snapshot.entryCount = entries.length;
   state.snapshot.updatedAt = entries.at(-1)?.at ?? state.snapshot.updatedAt;
   if (entry.type === 'session_renamed') state.snapshot.title = entry.title;
@@ -505,14 +487,8 @@ function addEntry(entry) {
   if (entry.type === 'assistant_message') {
     const streamId = entry.streamId && state.streams.has(entry.streamId)
       ? entry.streamId
-      : (state.streams.size ? state.streams.keys().next().value : null);
-    if (streamId) {
-      const queued = state.queuedBehind.get(streamId);
-      const key = entryKey(entry);
-      if (queued?.size && key) state.entryOrder.set(key, queued);
-      state.queuedBehind.delete(streamId);
-      state.streams.delete(streamId);
-    }
+      : (!entry.streamId && state.streams.size === 1 ? state.streams.keys().next().value : null);
+    if (streamId) state.streams.delete(streamId);
     renderStreams();
   }
   updateSummary(state.snapshot);
@@ -714,34 +690,6 @@ function contextShell(entry) {
   return details;
 }
 
-function displayEntries(entries) {
-  if (!state.entryOrder.size) return entries;
-  const queuedKeys = new Set();
-  for (const keys of state.entryOrder.values()) for (const key of keys) queuedKeys.add(key);
-  if (!queuedKeys.size) return entries;
-  const byKey = new Map(entries.map((entry) => [entryKey(entry), entry]));
-  const placed = new Set();
-  const result = [];
-  for (const entry of entries) {
-    const key = entryKey(entry);
-    if (placed.has(key) || queuedKeys.has(key)) continue;
-    result.push(entry);
-    placed.add(key);
-    for (const queuedKey of state.entryOrder.get(key) || []) {
-      const queued = byKey.get(queuedKey);
-      if (queued && !placed.has(queuedKey)) {
-        result.push(queued);
-        placed.add(queuedKey);
-      }
-    }
-  }
-  for (const entry of entries) {
-    const key = entryKey(entry);
-    if (!placed.has(key)) result.push(entry);
-  }
-  return result;
-}
-
 function saveDisclosureState(container) {
   const open = new Set();
   for (const details of container.querySelectorAll('details[data-disclosure]')) {
@@ -760,17 +708,58 @@ function labelDisclosures(container, prefix, open) {
   });
 }
 
+function pendingInputEntries() {
+  const entries = state.snapshot?.entries || [];
+  const resolved = new Set();
+  for (const entry of entries) {
+    if (typeof entry.pendingId === 'string') resolved.add(entry.pendingId);
+    if (entry.type === 'pending_discarded' && Array.isArray(entry.pendingIds)) {
+      for (const id of entry.pendingIds) if (typeof id === 'string') resolved.add(id);
+    }
+  }
+  return entries.filter((entry) => (
+    entry.type === 'pending_input'
+    && typeof entry.id === 'string'
+    && !resolved.has(entry.id)
+  ));
+}
+
+function renderPendingInputs() {
+  const container = $('pending-inputs');
+  if (!container) return;
+  const pending = pendingInputEntries();
+  container.hidden = pending.length === 0;
+  if (pending.length === 0) {
+    container.replaceChildren();
+    return;
+  }
+  const fragment = document.createDocumentFragment();
+  for (const entry of pending) {
+    const isUser = entry.kind === 'user';
+    const row = node('div', `pending-input ${isUser ? 'pending-user' : 'pending-context'}`);
+    const header = node('div', 'pending-input-header');
+    header.append(node('span', 'pending-input-label', isUser ? '用户消息 · 待发送' : '上下文 · 待注入'));
+    if (!isUser) {
+      const label = [entry.source?.kind, entry.source?.tool, entry.source?.subscriptionId].filter(Boolean).join(' · ');
+      if (label) header.append(node('span', 'source-label', label));
+    }
+    header.append(node('span', 'pending-input-timing', '当前步骤结束后处理'));
+    row.append(header);
+    const body = node('div', 'pending-input-content');
+    renderContent(body, entry.content);
+    row.append(body);
+    fragment.append(row);
+  }
+  container.replaceChildren(fragment);
+}
+
 function renderChat() {
   if (!state.snapshot) return;
   const container = $('messages');
   const openDetails = saveDisclosureState(container);
   const streamContainer = $('stream-messages');
   streamContainer.remove();
-  const entries = displayEntries(state.snapshot.entries);
-  const streamTimes = [...state.streams.values()]
-    .map((stream) => Date.parse(stream.at))
-    .filter(Number.isFinite);
-  const firstStreamAt = streamTimes.length ? Math.min(...streamTimes) : null;
+  const entries = state.snapshot.entries;
   const results = new Map();
   const callIds = new Set();
   for (const entry of entries) {
@@ -779,9 +768,16 @@ function renderChat() {
   }
   const fragment = document.createDocumentFragment();
   let visibleEntries = 0;
-  let streamPlaced = false;
   for (const entry of entries) {
-    if (entry.type === 'session_renamed') continue;
+    if ([
+      'session_renamed',
+      'run_started',
+      'run_finished',
+      'assistant_started',
+      'assistant_finished',
+      'pending_input',
+      'pending_discarded',
+    ].includes(entry.type)) continue;
     let element;
     if (['user_message', 'assistant_message', 'context_message'].includes(entry.type)) {
       const role = entry.type === 'user_message' ? 'user' : entry.type === 'context_message' ? 'context' : 'assistant';
@@ -805,9 +801,6 @@ function renderChat() {
     } else if (entry.type === 'tool_result') {
       if (callIds.has(entry.callId)) continue;
       element = toolCard(null, entry);
-    } else if (entry.type === 'run_started' || entry.type === 'run_finished') {
-      // 只是运行边界标记；完整内容仍在“日志”视图和 JSONL 中。
-      continue;
     } else if (entry.type === 'run_event') {
       element = node('div', 'run-event');
       element.append(timeNode(entry.at), document.createTextNode(entry.message || entry.event || '运行状态更新'));
@@ -820,21 +813,16 @@ function renderChat() {
       element = detailsBlock(`记录 · ${entry.type} · ${timeText(entry.at)}`, entry);
     }
     if (element) {
-      if (!streamPlaced && firstStreamAt !== null) {
-        const entryAt = Date.parse(entry.at);
-        if (Number.isFinite(entryAt) && entryAt > firstStreamAt) {
-          fragment.append(streamContainer);
-          streamPlaced = true;
-        }
-      }
       labelDisclosures(element, String(entry.seq ?? entry.id ?? visibleEntries), openDetails);
       fragment.append(element);
       visibleEntries += 1;
     }
   }
-  if (!streamPlaced) fragment.append(streamContainer);
+  // 流式气泡始终在已提交记录末尾；用户消息和上下文只在步骤边界按 seq 写入主记录。
+  fragment.append(streamContainer);
   const scrollTop = $('chat-scroll').scrollTop;
   container.replaceChildren(fragment);
+  renderPendingInputs();
   $('empty-state').hidden = visibleEntries > 0 || state.streams.size > 0;
   $('empty-description').textContent = '会话已准备就绪。说说你想在 Minecraft 中完成什么。';
   $('empty-new-session').hidden = true;
@@ -895,7 +883,7 @@ function updateComposer() {
   const running = loaded && (state.snapshot.running || ['running', 'waiting_user'].includes(state.snapshot.status));
   $('message-input').disabled = !loaded;
   $('send-message').disabled = !loaded || !configured || sending || !$('message-input').value.trim();
-  $('send-message').textContent = sending ? '发送中…' : running ? '排队发送 ↑' : '发送 ↑';
+  $('send-message').textContent = sending ? '发送中…' : running ? '插入发送 ↑' : '发送 ↑';
   $('stop-run').hidden = !loaded || !(
     running
     || state.snapshot?.jobs?.length
@@ -904,7 +892,7 @@ function updateComposer() {
   );
   $('stop-run').disabled = state.stopping.has(state.selectedId);
   $('stop-run').textContent = state.stopping.has(state.selectedId) ? '正在停止…' : '■ 停止';
-  $('composer-hint').textContent = !loaded ? '选择或新建会话开始' : !configured ? '请先在设置中配置模型' : running ? '任务进行中，新消息将排队处理' : 'Enter 发送 · Shift + Enter 换行';
+  $('composer-hint').textContent = !loaded ? '选择或新建会话开始' : !configured ? '请先在设置中配置模型' : running ? '任务进行中，新消息将在当前步骤结束后插入' : 'Enter 发送 · Shift + Enter 换行';
 }
 
 function resizeInput() {
@@ -929,7 +917,7 @@ async function sendMessage(event) {
       addEntry(entry);
       if ($('message-input').value === originalValue) { $('message-input').value = ''; resizeInput(); }
       state.drafts.set(id, $('message-input').value);
-      if (queued) notify('消息已发送，将由当前会话排队处理。');
+      if (queued) notify('消息已记录，将在当前步骤结束后按顺序处理。');
       $('message-input').focus();
     } else if (state.drafts.get(id) === originalValue) state.drafts.set(id, '');
     scheduleListRefresh();
