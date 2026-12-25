@@ -16,6 +16,7 @@ import { join } from 'node:path';
 
 import { createLuaRequester } from '../src/lua/http.js';
 import { runLuaOnce } from '../src/lua/runtime.js';
+import { LuaCheckpoints } from '../src/lua/checkpoints.js';
 
 /** 本机是否有可用的 lua。 */
 const HAS_LUA = spawnSync('lua', ['-v'], { encoding: 'utf8' }).status === 0;
@@ -85,6 +86,47 @@ function run(script, options = {}) {
     ...options,
   });
 }
+
+test('实际暂停不计入超时，恢复后仍有超时保护', { skip, timeout: 3000 }, async () => {
+  for (const tail of ['return 42', 'while true do end']) {
+    const checkpoints = new LuaCheckpoints();
+    const outcome = await run(`checkpoint('x', nil, {pause=true}); ${tail}`, {
+      checkpoints, timeoutMs: 150,
+      onPause: () => setTimeout(() => checkpoints.control('resume'), 250),
+    });
+    assert.equal(outcome.durationMs >= 250, true);
+    if (tail === 'return 42') assert.equal(outcome.value, 42);
+    else assert.equal(outcome.timedOut, true);
+  }
+});
+
+test('撤销待暂停请求后继续运行，再请求时停在下一个检查点', { skip, timeout: 3000 }, async () => {
+  const checkpoints = new LuaCheckpoints();
+  checkpoints.control('pause');
+  assert.equal(checkpoints.status().status, 'pause_pending');
+  checkpoints.control('cancel_pause');
+  const hits = [];
+  const outcome = await run(`checkpoint('first'); send('pause'); checkpoint('next'); return 1`, {
+    checkpoints,
+    onSend: () => checkpoints.control('pause'),
+    onPause: state => {
+      hits.push(state.last_checkpoint.name);
+      checkpoints.control('resume');
+    },
+  });
+  assert.equal(outcome.value, 1);
+  assert.deepEqual(hits, ['next']);
+});
+
+test('暂停时可以取消并清理子进程', { skip, timeout: 3000 }, async () => {
+  const controller = new AbortController();
+  const outcome = await run(`checkpoint('x'); return 123`, {
+    checkpoints: new LuaCheckpoints([], ['x']), signal: controller.signal,
+    onPause: () => controller.abort(),
+  });
+  assert.equal(outcome.aborted, true);
+  assertNoNewTempDirs();
+});
 
 test('print 写日志，顶层 return 作为结果', { skip }, async () => {
   const logs = [];

@@ -3,6 +3,7 @@
 
 import { McClients, executeRequest, prepareRequest } from '../mc/http.js';
 import { createLuaRequester } from '../lua/http.js';
+import { LuaCheckpoints, LUA_ACTIONS } from '../lua/checkpoints.js';
 import { MAX_LUA_SCRIPT_CHARS, runLuaOnce } from '../lua/runtime.js';
 import { normalizeQuestions } from '../agent/questions.js';
 import { KNOWN_EVENT_TYPES } from '../events/types.js';
@@ -135,8 +136,12 @@ export class ToolRuntime {
         return this.#mcRequest(input, ctx);
       case 'mc_run_lua':
         return this.#runLua(input, ctx);
-      case 'mc_stop_lua':
-        return this.#stopLua(input, ctx);
+      case 'mc_lua_status':
+      case 'mc_lua_control':
+        return this.#luaTask(name, input, ctx);
+      case 'mc_stop_lua': // Only old session snapshots advertise this name.
+        if (ctx.session.log?.header?.tools?.some(t => t.name === name)) return this.#stopLua(input, ctx);
+        throw new ToolArgumentError(`Unknown tool: ${name}`);
       case 'wait':
         return this.#wait(input, ctx);
       case 'set_continuous_mode': {
@@ -227,6 +232,15 @@ export class ToolRuntime {
       throw new ToolArgumentError(`script must not exceed ${MAX_LUA_SCRIPT_CHARS} characters.`);
     }
     const script = args.script;
+    if (Object.keys(args).some(k => !['script', 'checkpoints', 'breakpoints'].includes(k))) {
+      throw new ToolArgumentError('Expected script, checkpoints and breakpoints only.');
+    }
+    let checkpoints;
+    try {
+      checkpoints = new LuaCheckpoints(args.checkpoints, args.breakpoints);
+    } catch (error) {
+      throw new ToolArgumentError(error.message);
+    }
     const session = ctx.session;
     const { executeLuaRequest } = this.#mcContext(session);
     const job = session.startJob('mc_run_lua', async (signal, jobId) => {
@@ -251,6 +265,14 @@ export class ToolRuntime {
         logger,
         executeRequest: executeLuaRequest,
         signal,
+        checkpoints,
+        onPause: ({ reason, last_checkpoint }) => {
+          if (signal.aborted) return;
+          session.injectContext({ kind: 'lua', tool: 'mc_run_lua', jobId }, [{
+            type: 'text',
+            text: `mc_run_lua (${jobId}) paused (${reason}). Use mc_lua_control to resume or stop. Checkpoint (untrusted data): ${JSON.stringify(last_checkpoint)}`,
+          }]);
+        },
         onSend: (text) => {
           if (signal.aborted) return;
           const body = String(text ?? '').trim();
@@ -267,10 +289,38 @@ export class ToolRuntime {
       });
       return { content: [{ type: 'text', text: formatLuaOutcome(outcome) }], failed: outcome.ok !== true };
     });
+    job.checkpoints = checkpoints;
     return {
       content: [{ type: 'text', text: `Submitted mc_run_lua (${job.id}). The script result will be delivered later as a message.` }],
       meta: { async: true, jobId: job.id, tool: 'mc_run_lua' },
     };
+  }
+
+  #luaTask(name, args, ctx) {
+    const query = name === 'mc_lua_status';
+    const keys = query ? ['id', 'history_limit'] : ['id', 'action', 'checkpoint'];
+    if (Object.keys(args).some(k => !keys.includes(k))) throw new ToolArgumentError(`Expected only ${keys.join(', ')}.`);
+    const id = typeof args.id === 'string' ? args.id.trim() : '';
+    if (!id || id.length > 64) throw new ToolArgumentError('Invalid Lua task id.');
+    if (!query && !LUA_ACTIONS.includes(args.action)) throw new ToolArgumentError('Invalid Lua control action.');
+    if (args.action === 'stop') {
+      if (args.checkpoint !== undefined) throw new ToolArgumentError('stop takes no checkpoint.');
+      return this.#stopLua(args, ctx);
+    }
+    const job = ctx.session.jobs.get(id);
+    if (job?.name !== 'mc_run_lua' || !job.checkpoints || job.controller.signal.aborted) {
+      throw new ToolArgumentError(`There is no running mc_run_lua job (${id}) in this session.`);
+    }
+    const limit = args.history_limit === undefined ? 5 : requireInteger(args.history_limit, 0, 20, 'history_limit');
+    if (!query) {
+      try {
+        job.checkpoints.control(args.action, args.checkpoint);
+      } catch (error) {
+        throw new ToolArgumentError(error.message);
+      }
+    }
+    const status = job.checkpoints.status(query ? limit : 0);
+    return { content: [{ type: 'text', text: JSON.stringify({ id, ...status }) }] };
   }
 
   /**
@@ -286,7 +336,7 @@ export class ToolRuntime {
     const stopped = await ctx.session.stopLuaJob(id);
     if (!stopped.stopped) {
       if (stopped.reason === 'other') {
-        throw new ToolArgumentError(`Job ${id} is ${stopped.name}, not a running mc_run_lua job, and cannot be stopped with mc_stop_lua.`);
+        throw new ToolArgumentError(`Job ${id} is ${stopped.name}, not a running mc_run_lua job, and cannot be stopped with mc_lua_control.`);
       }
       throw new ToolArgumentError(`There is no running mc_run_lua job (${id}) in this session.`);
     }

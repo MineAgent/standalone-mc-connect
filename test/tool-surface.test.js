@@ -31,13 +31,14 @@ const TOOL_NAMES = [
   'mc_killaura',
   'mc_request',
   'mc_run_lua',
-  'mc_stop_lua',
+  'mc_lua_status',
+  'mc_lua_control',
   'subscribe_mc_event',
   'get_mc_event_types',
   'ask_user_question',
 ];
 
-test('工具面包含 28 个工具且顺序一致', () => {
+test('工具面包含 29 个工具且顺序一致', () => {
   const definitions = buildToolDefinitions();
   assert.deepEqual(definitions.map((definition) => definition.name), TOOL_NAMES);
   assert.equal(definitions.some((definition) => definition.name.startsWith('knowledge_')), false);
@@ -60,7 +61,7 @@ test('工具面包含 28 个工具且顺序一致', () => {
 
 test('all built-in tool descriptions and nested schema descriptions are English', () => {
   const definitions = buildToolDefinitions();
-  assert.equal(definitions.length, 28);
+  assert.equal(definitions.length, 29);
   function checkDescriptions(value, path) {
     if (value === null || typeof value !== 'object') return;
     for (const [key, child] of Object.entries(value)) {

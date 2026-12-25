@@ -477,7 +477,7 @@ test('取消信号会中止同步便利工具请求', async () => {
   }
 });
 
-test('mc_stop_lua 对其他异步任务 id 给出明确拒绝', async () => {
+test('mc_lua_control stop 对其他异步任务 id 给出明确拒绝', async () => {
   const mc = await fakeMc();
   try {
     const tool = runtime(mc.url);
@@ -490,11 +490,11 @@ test('mc_stop_lua 对其他异步任务 id 给出明确拒绝', async () => {
       promise: Promise.resolve(),
     });
     await assert.rejects(
-      call(tool, 'mc_stop_lua', { id: 'control1' }, session),
-      /Job control1 is mc_control.*cannot be stopped with mc_stop_lua/,
+      call(tool, 'mc_lua_control', { id: 'control1', action: 'stop' }, session),
+      /Job control1 is mc_control.*cannot be stopped with mc_lua_control/,
     );
     await assert.rejects(
-      call(tool, 'mc_stop_lua', { id: 'missing1' }, session),
+      call(tool, 'mc_lua_control', { id: 'missing1', action: 'stop' }, session),
       /There is no running mc_run_lua job/,
     );
     assert.equal(controller.signal.aborted, false);

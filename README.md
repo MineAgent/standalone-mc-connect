@@ -113,9 +113,9 @@ API Key 不在会话文件里；所有模型配置和它们的 Key 单独保存�
 
 工具调用 id、工具定义顺序和图片编码都由会话记录确定地重建。图片使用已保存字节重新编码为 data URL，不使用会过期的签名 URL。更改模型配置或 Key、或新建会话换模型是明确的用户操作；更改模型/接口可能使提供方缓存失效，但不会导致旧上下文被改写。上下文真正超限时程序报错并建议新建会话，不做自动摘要。缓存是否命中还取决于提供方。
 
-## 28 个工具
+## 29 个工具
 
-本后端提供 23 个 `mc_*`、`wait`、`set_continuous_mode`、2 个事件工具和 `ask_user_question`：
+本后端提供 24 个 `mc_*`、`wait`、`set_continuous_mode`、2 个事件工具和 `ask_user_question`：
 
 | 工具 | 用途 |
 |---|---|
@@ -143,12 +143,27 @@ API Key 不在会话文件里；所有模型配置和它们的 Key 单独保存�
 | `mc_killaura` | 读取或修改 Kill Aura 状态和配置 |
 | `mc_request` | 兜底调用任意以 `/` 开头的 Minecraft HTTP 接口；也支持图片响应 |
 | `mc_run_lua` | 后台执行一次性 Lua，适合多步 `mc.get`/`mc.post` 和本地计算 |
-| `mc_stop_lua` | 按任务 id 停止一次性 Lua |
+| `mc_lua_status` | 按任务 id 查询一次性 Lua 的检查点、命中次数、断点及最近历史 |
+| `mc_lua_control` | 管理断点、请求暂停、单步、恢复或终止一次性 Lua |
 | `subscribe_mc_event` | 订阅游戏事件：common 合并投递，advanced 交给常驻 Lua 处理 |
 | `get_mc_event_types` | 读取 `/evt/` 的事件类型目录 |
 | `ask_user_question` | 在网页上向用户提问并等待回答 |
 
-`mc_control`、`mc_eat`、`mc_mine`、`mc_request`、`mc_run_lua` 和 `wait` 先返回受理回执，完成结果会作为带来源的上下文追加到会话并唤醒 Agent；其余工具等待结果后直接返回。参数在本机先校验，空的命令、越界数量、多余参数等不会发出请求或创建后台任务。`mc_stop_lua` 只能停止 `mc_run_lua`，不能停止其它后台任务或事件订阅。`mc_request` 不支持任意主机，只能访问配置的 Minecraft HTTP 地址；有专用工具时优先用专用工具。
+`mc_control`、`mc_eat`、`mc_mine`、`mc_request`、`mc_run_lua` 和 `wait` 先返回受理回执，完成结果会作为带来源的上下文追加到会话并唤醒 Agent；其余工具等待结果后直接返回。参数在本机先校验，空的命令、越界数量、多余参数等不会发出请求或创建后台任务。`mc_lua_control` 只控制当前会话的一次性 Lua，不影响其它任务或事件订阅。`mc_request` 不支持任意主机，只能访问配置的 Minecraft HTTP 地址；有专用工具时优先用专用工具。
+
+`mc_run_lua` 可在启动时声明检查点及多个断点，例如：
+
+```json
+{
+  "script": "local n = 1; checkpoint('ready', {n=n}); n = n+1; checkpoint('done', {n=n}); return n",
+  "checkpoints": [{"name":"ready","description":"初始化完成"},{"name":"done"}],
+  "breakpoints": ["ready", "done"]
+}
+```
+
+用 `mc_lua_status({id, history_limit:5})` 查看进度（最多 20 条）。声明非空计划时，脚本和断点都必须使用计划中的名字；否则按首次出现记录。普通检查点不通知 Agent，断点和 `checkpoint('ready', nil, {pause=true})` 会暂停并通知。数据最多 2048 字节 JSON。暂停不计入 5 分钟超时，也不会停止已发出的游戏动作，请在安全边界设置检查点。
+
+`mc_lua_control` 传入 `id` 和 `action`：`resume` 从原处继续，断点持续生效，循环中再次命中仍会暂停；`step` 继续到下一个检查点。`set_breakpoint`、`remove_breakpoint` 另传 `checkpoint` 名，`clear_breakpoints` 清空断点但不恢复。`pause` 请求在下一个检查点暂停（`pause_pending`），可用 `cancel_pause` 撤销；未执行到检查点不会暂停。`stop` 可直接终止，包括已暂停或无检查点的任务。
 
 DSH 的 3 个 `knowledge_*` 属于「MC 模式(知识库)」，不在本后端中；DSH 自己的 `exit_plan_mode` 属于计划模式，本后端没有计划模式，因此不提供。工具定义在创建会话时固定：升级前已有的会话仍只保留原来的工具快照，要使用新增工具需要新建会话。
 
@@ -212,7 +227,7 @@ SSE 先发送 `{type:"snapshot", session}`，再发送消息、助手增量、�
 npm test
 ```
 
-自动测试覆盖会话 JSONL、上下文与缓存前缀、27 个工具的定义和快照、工具调用逐次批准/拒绝/自动允许及持久化、`mc_*` 便利工具的请求/校验/异步任务/截图/错误与取消、Lua、事件订阅、会话端口独占/释放/重设/持久化/旧会话迁移、按端口路由、SSE、API、设置不回传 Key、无删除接口和 Host/Origin 校验。
+自动测试覆盖会话 JSONL、上下文与缓存前缀、工具的定义和快照、工具调用逐次批准/拒绝/自动允许及持久化、`mc_*` 便利工具的请求/校验/异步任务/截图/错误与取消、Lua、事件订阅、会话端口独占/释放/重设/持久化/旧会话迁移、按端口路由、SSE、API、设置不回传 Key、无删除接口和 Host/Origin 校验。
 
 真实 Minecraft 验收需要在本地运行可用的 Minecraft 测试实例/脚本，并避免打断正在游玩的客户端。验收过的路径包括：真实 `/aif/info` 读取、真实截图作为图片进入会话和模型上下文、真实 Lua 多步请求。真实 LLM 需要用户提供可用的 API Key。
 

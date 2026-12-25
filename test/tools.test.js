@@ -195,6 +195,49 @@ test('mc_run_lua 后台执行并返回结果，stderr/print 走日志', async ()
   }
 });
 
+test('Lua 多断点、单步、动态控制、循环命中与局部变量保留', { timeout: 5000 }, async t => {
+  const tool = runtime('http://localhost');
+  const { session } = sessionStub();
+  let notify;
+  const next = () => new Promise(resolve => { notify = resolve; });
+  let paused = next();
+  session.injectContext = () => notify();
+  const call = (name, args) => tool.execute(name, args, { session });
+  const checkpoints = ['a', 'b', 'c', 'd'].map(name => ({ name }));
+  await assert.rejects(call('mc_run_lua', { script: 'return 1', checkpoints, breakpoints: ['e'] }), /Undeclared/);
+  assert.equal(session.jobs.size, 0);
+  const { meta: { jobId: id } } = await call('mc_run_lua', {
+    checkpoints, breakpoints: ['a', 'c'],
+    script: `local x = 40; checkpoint('a'); checkpoint('b');
+      for i=1,2 do x=x+1; checkpoint('c',{x=x}) end; checkpoint('d'); return x`,
+  });
+  const job = session.jobs.get(id);
+  t.after(() => job.controller.abort());
+  const status = async () => JSON.parse((await call('mc_lua_status', { id })).content[0].text);
+  const control = (action, checkpoint) => call('mc_lua_control', { id, action, checkpoint });
+  for (const [name, action] of [['a', 'resume'], ['c', 'resume'], ['c', 'step'], ['d', 'resume']]) {
+    await Promise.race([paused, job.promise.then(r => { throw Error(r.content[0].text); })]);
+    const state = await status();
+    assert.equal(state.status, 'paused');
+    assert.equal(state.last_checkpoint.name, name);
+    if (name === 'a') {
+      await control('set_breakpoint', 'b');
+      await control('remove_breakpoint', 'b');
+      await assert.rejects(call('mc_lua_control', { id, action, data: {} }), /Expected only/);
+    }
+    if (name === 'd') {
+      assert.deepEqual(state.history.map(h => h.name), ['a', 'b', 'c', 'c', 'd']);
+      assert.equal(state.history[3].data.x, 42);
+      assert.equal(state.history[3].hit, 2);
+      await control('clear_breakpoints');
+      assert.deepEqual((await status()).breakpoints, []);
+    }
+    paused = next();
+    await control(action);
+  }
+  assert.match((await job.promise).content[0].text, /Return value:\n42/);
+});
+
 test('get_mc_event_types 读取本地事件目录，无法连接时退回已知类型', async () => {
   const mc = await fakeMc();
   try {

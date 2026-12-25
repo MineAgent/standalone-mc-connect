@@ -390,6 +390,20 @@ local function print_log(...)
   log(table.concat(parts, "\t"))
 end
 
+local checkpoint_id = 0
+local function checkpoint(name, data, options)
+  if type(name) ~= 'string' or #name > 256 then error('invalid checkpoint name', 0) end
+  if data ~= nil and #json.encode(data) > 2048 then error('checkpoint data exceeds 2048 bytes', 0) end
+  checkpoint_id = checkpoint_id + 1
+  local id = checkpoint_id
+  emit({ cmd = 'checkpoint', id = id, name = name, data = data, pause = options ~= nil and options.pause == true })
+  local message = read_message()
+  if not message or message.type ~= 'checkpoint_result' or message.id ~= id then
+    error('missing checkpoint response', 0)
+  end
+  if not message.ok then error(message.error, 0) end
+end
+
 local sleep_request_id = 0
 local function os_sleep(seconds)
   if type(seconds) ~= "number" or seconds ~= seconds or seconds < 0 or seconds == math.huge then
@@ -724,6 +738,7 @@ local function __session_loop()
     if message.type == "run" then
       local once = message.once == true
       current_mode = once and "once" or "advanced"
+      __env.checkpoint = once and checkpoint or nil
       local chunk, load_error = __load_chunk(message.script)
       if chunk == nil then
         emit({ cmd = "run_done", id = message.id, ok = false, error = tostring(load_error) })
@@ -1257,6 +1272,18 @@ export class LuaRuntime {
       }
       return;
     }
+    if (command.cmd === 'checkpoint') {
+      const reply = (error) => this.writeLine(`${JSON.stringify({
+        type: 'checkpoint_result', id: command.id, ok: !error, error,
+      })}\n`);
+      try {
+        if (!this.onCheckpoint) return reply('Checkpoint control unavailable');
+        if (!this.onCheckpoint(command, reply)) return reply();
+      } catch (error) {
+        return reply(String(error));
+      }
+      return;
+    }
     if (command.cmd === 'sleep') {
       const seconds = Number(command.seconds);
       const id = command.id;
@@ -1664,6 +1691,8 @@ export class SessionLua {
       let aborted = false;
       let timeoutTimer;
       let abortListener;
+      let remaining = timeoutMs;
+      let runningSince;
       const runPromise = runtime.runScript(script, true);
       const guard = new Promise((_resolve, reject) => {
         if (signal !== undefined) {
@@ -1673,13 +1702,37 @@ export class SessionLua {
           };
           signal.addEventListener('abort', abortListener, { once: true });
         }
-        if (timeoutMs > 0) {
-          timeoutTimer = setTimeout(() => {
-            timedOut = true;
-            reject(new Error(`Lua script exceeded ${timeoutMs} ms and was terminated`));
-          }, timeoutMs);
+        const expire = () => {
+          timedOut = true;
+          reject(new Error(`Lua script exceeded ${timeoutMs} ms and was terminated`));
+        };
+        const arm = () => {
+          if (timeoutMs <= 0) return;
+          runningSince = performance.now();
+          timeoutTimer = setTimeout(expire, remaining);
           timeoutTimer.unref?.();
-        }
+        };
+        arm();
+        runtime.onCheckpoint = (command, reply) => {
+          if (aborted || timedOut || runtime.exited) return true;
+          const paused = options.checkpoints?.arrive(command, () => {
+            if (aborted || timedOut || runtime.exited) return;
+            arm();
+            void reply();
+          });
+          if (!paused) return false;
+          if (timeoutMs > 0) {
+            clearTimeout(timeoutTimer);
+            remaining -= performance.now() - runningSince;
+            if (remaining <= 0) { expire(); return true; }
+          }
+          try {
+            options.onPause?.(options.checkpoints.status(0));
+          } catch (error) {
+            this.logger?.warn?.(`Lua pause notification failed: ${String(error)}`);
+          }
+          return true;
+        };
       });
       try {
         const command = await Promise.race([runPromise, guard]);
@@ -1723,6 +1776,8 @@ export class SessionLua {
       } finally {
         if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
         if (abortListener !== undefined) signal?.removeEventListener('abort', abortListener);
+        runtime.onCheckpoint = undefined;
+        if (options.checkpoints) options.checkpoints.held = null;
         runtime.onSend = undefined;
         runtime.onForward = undefined;
       }
@@ -1838,6 +1893,8 @@ export async function runLuaOnce(options) {
       executeRequest: options.executeRequest,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
+      checkpoints: options.checkpoints,
+      onPause: options.onPause,
       onSend: options.onSend,
     });
   } finally {
