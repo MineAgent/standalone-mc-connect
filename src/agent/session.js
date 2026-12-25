@@ -133,6 +133,8 @@ export class AgentSession extends EventEmitter {
     this.pendingApproval = undefined;
     this.jobs = new Map();
     this.waitJobId = undefined;
+    this.continuousMode = false;
+    this.continuationTimer = undefined;
     this.subscription = undefined;
     this.streamId = undefined;
 
@@ -177,6 +179,7 @@ export class AgentSession extends EventEmitter {
    */
   setEventPort(port) {
     const entry = this.log.setEventPort(port);
+    if (port === null) this.setContinuousMode(false);
     this.emit('event', {
       type: 'ports',
       mcPort: this.mcPort,
@@ -245,9 +248,56 @@ export class AgentSession extends EventEmitter {
       : view;
   }
 
-  /**
-   * 没有运行中任务时启动一次 Agent 运行。
-   */
+  /** 仅在当前服务进程内生效；开启本身不会启动模型。 */
+  setContinuousMode(enabled, { fromUser = false } = {}) {
+    if (typeof enabled !== 'boolean') throw new SessionError('enabled must be a boolean.', 400);
+    if (enabled) {
+      if (this.stopping) throw new SessionError('会话正在停止。', 409);
+      this.#requirePort();
+    }
+    if (enabled === this.continuousMode) return enabled;
+    if (!enabled) this.#cancelContinuation();
+    this.continuousMode = enabled;
+    this.emit('event', { type: 'continuous_mode', continuousMode: enabled });
+    if (fromUser) {
+      this.injectContext({ kind: 'runtime', event: 'continuous_mode' }, [{
+        type: 'text', text: `The user ${enabled ? 'enabled' : 'disabled'} continuous mode for this session. This is a setting change, not a new task.`,
+      }], { wake: false });
+    }
+    return enabled;
+  }
+
+  #cancelContinuation() {
+    clearTimeout(this.continuationTimer);
+    this.continuationTimer = undefined;
+  }
+
+  #canContinue() {
+    return this.continuousMode && !this.active && !this.stopping && !this.stopRequested
+      && !this.releasingPort && this.portReady && this.waitJobId === undefined
+      && !this.pendingQuestion && !this.pendingApproval;
+  }
+
+  #scheduleContinuation() {
+    if (!this.#canContinue() || this.continuationTimer !== undefined) return;
+    this.continuationTimer = setTimeout(() => {
+      this.continuationTimer = undefined;
+      if (!this.#canContinue()) return;
+      const canToggle = this.log.header.tools.some(tool => tool.name === 'set_continuous_mode');
+      try {
+        this.injectContext({ kind: 'runtime', event: 'continuous_wake' }, [{
+          type: 'text',
+          text: 'Automatic wake (continuous mode). Continue the current task. Use wait for a delay.'
+            + (canToggle ? ' Disable continuous mode with set_continuous_mode when done, blocked, or awaiting user input.' : ''),
+        }]);
+      } catch (error) {
+        this.setContinuousMode(false);
+        this.lastError = errorText(error);
+        this.#setStatus('error', this.lastError);
+      }
+    }, 1000);
+  }
+
   #wake() {
     this.kick();
   }
@@ -257,6 +307,7 @@ export class AgentSession extends EventEmitter {
    */
   kick() {
     if (this.stopping || this.active || this.releasingPort || !this.portReady) return;
+    this.#cancelContinuation();
     const controller = new AbortController();
     this.active = true;
     this.abortController = controller;
@@ -273,19 +324,21 @@ export class AgentSession extends EventEmitter {
         this.abortController = undefined;
         this.activePromise = undefined;
         this.streamId = undefined;
+        if (previousStatus !== 'finished') this.setContinuousMode(false);
         if (this.stopping || this.stopRequested) {
           this.#setStatus(this.lastError ? 'error' : 'idle');
         } else if (previousStatus === 'error') {
           this.#setStatus('error');
         } else {
           this.#setStatus('idle');
+          if (previousStatus === 'finished') this.#scheduleContinuation();
         }
       });
   }
 
   /**
    * 提交运行中收到的待处理输入，按到达顺序追加为正式消息。
-   * @returns {number} 提交条数。
+   * @returns {number} 需要继续调用模型的输入条数。
    */
   #commitPending() {
     let committed = 0;
@@ -297,7 +350,7 @@ export class AgentSession extends EventEmitter {
         this.log.appendContext(item.source, item.content, { pendingId: item.id });
       }
       this.pendingInputs.shift();
-      committed += 1;
+      if (item.wake !== false) committed += 1;
     }
     return committed;
   }
@@ -645,6 +698,7 @@ export class AgentSession extends EventEmitter {
       this.pendingInputs.push({
         id: pending.id,
         kind: 'context',
+        wake: options.wake,
         source,
         content,
       });
@@ -981,10 +1035,11 @@ export class AgentSession extends EventEmitter {
     const hadQuestion = this.pendingQuestion !== undefined;
     const hadApproval = this.pendingApproval !== undefined;
     const hadSubscription = this.eventHub.status(this.id).status === 'active';
-    if (!hadRun && !hadJobs && !hadQuestion && !hadApproval && !hadSubscription) return false;
+    if (!hadRun && !hadJobs && !hadQuestion && !hadApproval && !hadSubscription && !this.continuousMode) return false;
 
     this.stopping = true;
     this.stopRequested = true;
+    this.setContinuousMode(false);
     this.abortController?.abort(abortError());
     if (this.pendingQuestion !== undefined) {
       const pending = this.pendingQuestion;
@@ -1046,6 +1101,7 @@ export class AgentSession extends EventEmitter {
       entries: this.log.entries,
       status,
       running: this.active,
+      continuousMode: this.continuousMode,
       model: this.#modelInfo(),
       question: this.pendingQuestion === undefined ? null : this.#publicQuestion(this.pendingQuestion),
       approval: this.pendingApproval === undefined ? null : this.#publicApproval(this.pendingApproval),

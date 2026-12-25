@@ -64,7 +64,7 @@ function formatLuaOutcome(outcome) {
 }
 
 /**
- * 27 个内部工具的运行时。它们只由本程序自己的 Agent 调用。
+ * 内部工具的运行时。它们只由本程序自己的 Agent 调用。
  */
 export class ToolRuntime {
   /**
@@ -139,6 +139,13 @@ export class ToolRuntime {
         return this.#stopLua(input, ctx);
       case 'wait':
         return this.#wait(input, ctx);
+      case 'set_continuous_mode': {
+        if (typeof input.enabled !== 'boolean' || Object.keys(input).length !== 1) {
+          throw new ToolArgumentError('Expected only enabled (boolean).');
+        }
+        const continuousMode = ctx.session.setContinuousMode(input.enabled);
+        return { content: [{ type: 'text', text: JSON.stringify({ continuousMode }) }] };
+      }
       case 'subscribe_mc_event':
         return this.#subscribe(input, ctx);
       case 'get_mc_event_types':

@@ -6,6 +6,7 @@ const state = {
   sessions: [], selectedId: null, snapshot: null, status: null, settings: null,
   source: null, selectionVersion: 0, streams: new Map(),
   drafts: new Map(), sending: new Set(), stopping: new Set(),
+  changingMode: new Set(), modeRevision: 0,
   questionPending: new Set(), answeredQuestions: new Set(),
   approvalPending: new Set(), autoApprovePending: new Set(), decidedApprovals: new Set(),
   renderedQuestion: null, renderedApproval: null, autoApproveTools: false,
@@ -490,6 +491,13 @@ function handleEvent(event) {
       if (state.snapshot) {
         state.snapshot.subscription = event.subscription ?? null;
         renderSessionHeader();
+      }
+      break;
+    case 'continuous_mode':
+      if (state.snapshot) {
+        state.modeRevision += 1;
+        state.snapshot.continuousMode = event.continuousMode;
+        updateComposer();
       }
       break;
     case 'ports':
@@ -1077,8 +1085,16 @@ function updateComposer() {
   $('message-input').disabled = !loaded || !portReady || state.portBusy;
   $('send-message').disabled = !loaded || !portReady || state.portBusy || !configured || sending || !$('message-input').value.trim();
   $('send-message').textContent = sending ? '发送中…' : running ? '插入发送 ↑' : '发送 ↑';
+  const continuous = $('continuous-mode');
+  const enabled = state.snapshot?.continuousMode === true;
+  continuous.hidden = !loaded;
+  continuous.disabled = (!enabled && !portReady) || state.changingMode.has(state.selectedId) || state.stopping.has(state.selectedId);
+  continuous.setAttribute('aria-pressed', String(enabled));
+  continuous.textContent = enabled ? '✓ 持续模式：开' : '持续模式：关';
+  continuous.classList.toggle('active', enabled);
   $('stop-run').hidden = !loaded || !(
     running
+    || enabled
     || state.snapshot?.jobs?.length
     || state.snapshot?.question
     || state.snapshot?.approval
@@ -1118,6 +1134,26 @@ async function sendMessage(event) {
     scheduleListRefresh();
   } catch (error) { notify(`消息未能发送：${errorMessage(error)}`, 'error'); }
   finally { state.sending.delete(id); updateComposer(); }
+}
+
+async function toggleContinuousMode() {
+  const id = state.selectedId;
+  const snapshot = state.snapshot;
+  if (!id || !snapshot || state.changingMode.has(id)) return;
+  const enabled = !snapshot.continuousMode;
+  const revision = state.modeRevision;
+  state.changingMode.add(id);
+  updateComposer();
+  try {
+    const result = await api(`${sessionPath(id)}/continuous-mode`, { method: 'PUT', body: { enabled } });
+    // 请求期间可能已收到更新的 Agent 切换或停止事件。
+    if (state.snapshot === snapshot && revision === state.modeRevision) snapshot.continuousMode = result.continuousMode;
+  } catch (error) {
+    notify(`持续模式切换失败：${errorMessage(error)}`, 'error');
+  } finally {
+    state.changingMode.delete(id);
+    updateComposer();
+  }
 }
 
 async function stopRun() {
@@ -1948,6 +1984,7 @@ function attachEvents() {
     }
   });
   $('stop-run').addEventListener('click', stopRun);
+  $('continuous-mode').addEventListener('click', toggleContinuousMode);
   $('auto-allow-tools').addEventListener('click', toggleAutoAllowTools);
   $('chat-scroll').addEventListener('scroll', updateScrollPosition, { passive: true });
   $('scroll-bottom').addEventListener('click', () => {

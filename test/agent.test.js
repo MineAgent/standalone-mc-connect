@@ -8,6 +8,7 @@ import { streamChat } from '../src/llm/client.js';
 import { Settings } from '../src/settings.js';
 import { SessionLog } from '../src/sessions/log.js';
 import { buildToolDefinitions } from '../src/tools/definitions.js';
+import { ToolRuntime } from '../src/tools/runtime.js';
 
 function tempRoot() {
   return mkdtempSync(join(tmpdir(), 'mineagent-mc-agent-test-'));
@@ -77,6 +78,122 @@ function autoApproveAll(session) {
   session.on('event', listener);
   return () => session.off('event', listener);
 }
+
+function continuousFixture(t, llmCall) {
+  const root = tempRoot();
+  const tools = new ToolRuntime({ baseUrl: 'http://127.0.0.1:3420' });
+  const { session } = makeSession({ root, tools, llmCall });
+  t.after(async () => {
+    await session.dispose();
+    rmSync(root, { recursive: true, force: true });
+  });
+  return session;
+}
+
+const finished = { content: '完成', reasoning: '', toolCalls: [] };
+
+test('持续模式：默认关闭，正常结束后续跑，其他输入抢先到达时不重复唤醒', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  const session = continuousFixture(t, async ({ messages }) => { calls.push(messages); return finished; });
+  const other = continuousFixture(t, async () => finished);
+  session.sendUserMessage('开始');
+  await session.activePromise;
+  session.setContinuousMode(true);
+  assert.equal(other.snapshot().continuousMode, false);
+  t.mock.timers.tick(2000);
+  assert.equal(calls.length, 1);
+  session.sendUserMessage('继续');
+  await session.activePromise;
+  t.mock.timers.tick(500);
+  session.injectContext({ kind: 'event' }, [{ type: 'text', text: 'event' }]);
+  await session.activePromise;
+  t.mock.timers.tick(999);
+  assert.equal(calls.length, 3);
+  t.mock.timers.tick(1);
+  await session.activePromise;
+  assert.match(calls[3].at(-1).content, /Automatic wake/);
+  assert.equal(await session.stop(), true);
+  t.mock.timers.tick(2000);
+  assert.equal(calls.length, 4);
+  assert.equal(session.continuousMode, false);
+});
+
+test('持续模式：wait 优先，到期只唤醒一次，手动关闭不取消 wait', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let count = 0;
+  const session = continuousFixture(t, async () => { count++; return finished; });
+  session.setContinuousMode(true);
+  const wait = session.startWaitJob(3000);
+  session.sendUserMessage('等一下');
+  await session.activePromise;
+  t.mock.timers.tick(2999);
+  assert.equal(count, 1);
+  t.mock.timers.tick(1);
+  await wait.promise;
+  await session.activePromise;
+  assert.equal(count, 2);
+  t.mock.timers.tick(1000);
+  await session.activePromise;
+  assert.equal(count, 3);
+  const next = session.startWaitJob(2000);
+  session.setContinuousMode(false, { fromUser: true });
+  t.mock.timers.tick(2000);
+  await next.promise;
+  await session.activePromise;
+  assert.equal(count, 4);
+});
+
+test('持续模式工具需审批，拒绝及非法参数不修改状态，批准可开关', async t => {
+  const name = 'set_continuous_mode';
+  const session = continuousFixture(t, async ({ messages }) => messages.at(-1).role === 'tool'
+    ? finished : { content: '', reasoning: '', toolCalls: [{ id: messages.at(-1).content, name, arguments: '{"enabled":true}' }] });
+  for (const args of [{ enabled: 1 }, { enabled: true, extra: false }]) {
+    await assert.rejects(session.tools.execute(name, args, { session }), /boolean/);
+  }
+  session.sendUserMessage('reject');
+  await waitFor(() => session.pendingApproval);
+  session.rejectToolCall('reject');
+  await session.activePromise;
+  assert.equal(session.continuousMode, false);
+  autoApproveAll(session);
+  session.sendUserMessage('approve');
+  await session.activePromise;
+  assert.equal(session.continuousMode, true);
+  await session.tools.execute(name, { enabled: false }, { session });
+  assert.equal(session.continuousMode, false);
+  assert.equal(session.continuationTimer, undefined);
+});
+
+test('持续模式：本轮内关闭不会打断或增加模型调用；错误、释放端口和关闭服务取消续跑', async t => {
+  let count = 0;
+  const session = continuousFixture(t, async () => { count++; return finished; });
+  session.setContinuousMode(true);
+  session.sendUserMessage('开始');
+  session.setContinuousMode(false, { fromUser: true });
+  await session.activePromise;
+  assert.equal(count, 1);
+  assert.equal(session.lastRunStatus, 'finished');
+  session.setContinuousMode(true);
+  session.sendUserMessage('继续');
+  await session.activePromise;
+  await session.releaseEventPort();
+  assert.equal(session.continuousMode, false);
+  assert.throws(() => session.setContinuousMode(true), SessionError);
+  session.setEventPort(3422);
+  session.setContinuousMode(true);
+  session.llmCall = async () => { throw new Error('model failure'); };
+  session.sendUserMessage('出错');
+  await session.activePromise;
+  assert.equal(session.continuousMode, false);
+  session.setContinuousMode(true);
+  session.llmCall = async () => finished;
+  session.sendUserMessage('最后一轮');
+  await session.activePromise;
+  await session.dispose();
+  assert.equal(session.continuationTimer, undefined);
+  assert.equal(session.continuousMode, false);
+});
 
 test('wait completion and question cancellation use English model-facing text', async () => {
   const root = tempRoot();

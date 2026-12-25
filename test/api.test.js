@@ -287,6 +287,20 @@ test('3423 API：设置不回传 Key，会话不删除，聊天与提问走同�
     const sse = await openEvents(`${base}/api/sessions/${sessionId}/events`);
     await waitFor(() => sse.events.some((event) => event.type === 'snapshot'));
     assert.equal(sse.events[0].session.id, sessionId);
+    assert.equal(sse.events[0].session.continuousMode, false);
+    const changeMode = body => json(`/api/sessions/${sessionId}/continuous-mode`, {
+      method: 'PUT', body: JSON.stringify(body),
+    });
+    for (const invalid of [{}, { enabled: 'false' }, { enabled: true, other: 1 }]) {
+      assert.equal((await changeMode(invalid)).response.status, 400);
+    }
+    for (const enabled of [true, false]) {
+      assert.deepEqual((await changeMode({ enabled })).data, { continuousMode: enabled });
+      await waitFor(() => sse.events.some(e => e.type === 'continuous_mode' && e.continuousMode === enabled));
+      const view = (await json(`/api/sessions/${sessionId}`)).data.session;
+      assert.equal(view.continuousMode, enabled);
+      assert.equal(view.running, false);
+    }
     assert.equal((await json('/api/status')).data.mc.ok, true);
 
     script.push({ content: '第一条回复' });

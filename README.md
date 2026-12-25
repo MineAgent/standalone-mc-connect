@@ -113,9 +113,9 @@ API Key 不在会话文件里；所有模型配置和它们的 Key 单独保存�
 
 工具调用 id、工具定义顺序和图片编码都由会话记录确定地重建。图片使用已保存字节重新编码为 data URL，不使用会过期的签名 URL。更改模型配置或 Key、或新建会话换模型是明确的用户操作；更改模型/接口可能使提供方缓存失效，但不会导致旧上下文被改写。上下文真正超限时程序报错并建议新建会话，不做自动摘要。缓存是否命中还取决于提供方。
 
-## 27 个工具
+## 28 个工具
 
-DSH「MC 模式」可见 23 个 `mc_*`、`wait`、2 个事件工具和 `ask_user_question`；本后端现在使用同一套工具面，共 27 个工具：
+本后端提供 23 个 `mc_*`、`wait`、`set_continuous_mode`、2 个事件工具和 `ask_user_question`：
 
 | 工具 | 用途 |
 |---|---|
@@ -129,6 +129,7 @@ DSH「MC 模式」可见 23 个 `mc_*`、`wait`、2 个事件工具和 `ask_user
 | `mc_cursor` | 鼠标光标位置 |
 | `mc_control` | 异步发送按键、鼠标、视角、聊天和打字输入 |
 | `wait` | 异步定时提醒（最长 90 秒） |
+| `set_continuous_mode` | 用 `enabled`（布尔值）开关当前会话的持续模式，沿用工具审批流程 |
 | `mc_craft` | 合成物品 |
 | `mc_hotbar` | 把背包物品换到快捷栏 |
 | `mc_furnace` | 在打开的熔炉界面放入或取出物品 |
@@ -166,6 +167,7 @@ DSH 的 3 个 `knowledge_*` 属于「MC 模式(知识库)」，不在本后端�
 - `POST /api/prompts`、`PATCH /api/prompts/:id`、`DELETE /api/prompts/:id`
 - `GET /api/sessions`、`POST /api/sessions`（必须带 `modelId`，可选 `promptId`、`mcPort`、`eventPort`）、`GET /api/sessions/:id`、`PATCH /api/sessions/:id`
 - `PUT /api/sessions/:id/event-port`（`{ "eventPort": 3422 }` 设置或更换事件端口，端口被占用返回 `409`）、`DELETE /api/sessions/:id/event-port`（释放事件端口；会话运行中返回 `409`）
+- `PUT /api/sessions/:id/continuous-mode`（请求 `{ "enabled": true }` 或 `{ "enabled": false }`，响应及会话快照含 `continuousMode`，变更通过 SSE `continuous_mode` 广播）
 - `POST /api/sessions/:id/messages`、`POST /api/sessions/:id/stop`
 - `GET /api/sessions/:id/events`（SSE）
 - `POST /api/sessions/:id/approvals/:callId/approve`、`.../reject`
@@ -176,6 +178,12 @@ DSH 的 3 个 `knowledge_*` 属于「MC 模式(知识库)」，不在本后端�
 没有删除会话的路由，没有 `/api/tools` 之类让外部程序直接调用 MC 工具的路由。`GET /api/settings` 会返回预设 prompt、内置 `defaultPrompt` 的名称和内容，但模型接口只返回 `hasApiKey`/`ready`，不回传 API Key；保存后测试连接调用的是该模型已保存的配置。所有响应都不带 CORS；请求必须来自 `127.0.0.1:<端口>`，其他网页 Origin 的变更请求会被拒绝。这不是多用户服务，只信任本机使用者和本机进程。
 
 SSE 先发送 `{type:"snapshot", session}`，再发送消息、助手增量、工具状态、工具调用审批、提问和运行状态事件；断线重连接收完整快照，断线不等于停止任务。
+
+## 持续模式
+
+在会话顶部开启「持续模式」后，Agent 每轮正常结束约 1 秒后会自动继续当前任务。空闲时开启不会重跑历史任务，请先发消息。已有 `wait` 定时器时不额外唤醒，由定时器到期通知；新消息、事件和其他后台结果仍能正常唤醒。此模式会持续消耗模型额度，关闭浏览器不会停止它。
+
+每个会话默认关闭，刷新页面不改变开关。关闭开关只取消自动续跑，不打断本轮或取消 `wait`。点击「停止」、运行失败、释放事件端口或服务重启都会关闭持续模式。旧会话保留原工具快照，只能从网页或 API 切换；新会话中 Agent 也可用工具开关，完成任务或需要用户决定时应关闭。
 
 ## 停止与重启
 

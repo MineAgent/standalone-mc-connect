@@ -32,7 +32,7 @@ function convenienceDefinition(name) {
 }
 
 /**
- * 本版本的 27 个模型可见工具。会话头会保存这些定义的快照。
+ * 本版本的模型可见工具。会话头会保存这些定义的快照。
  * @returns {object[]} 工具定义列表。
  */
 export function buildToolDefinitions() {
@@ -60,6 +60,16 @@ export function buildToolDefinitions() {
           },
         },
         required: ['waitMs'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'set_continuous_mode',
+      description: 'Enable or disable continuous mode for this session. When enabled, a finished turn automatically resumes after one second unless a wait timer is pending. Use wait for delays. Disable when done, blocked, or awaiting user input. Respect manual changes by the user.',
+      parameters: {
+        type: 'object',
+        properties: { enabled: { type: 'boolean' } },
+        required: ['enabled'],
         additionalProperties: false,
       },
     },

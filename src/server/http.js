@@ -354,6 +354,16 @@ export function createHttpServer(app) {
       sendJson(response, 200, { session: updated.snapshot() });
       return;
     }
+    if (rest === '/continuous-mode' && method === 'PUT') {
+      const body = await readJson(request);
+      if (typeof body?.enabled !== 'boolean' || Object.keys(body).length !== 1) {
+        sendJson(response, 400, { error: '请只提供布尔值 enabled。' });
+        return;
+      }
+      const continuousMode = session.setContinuousMode(body.enabled, { fromUser: true });
+      sendJson(response, 200, { continuousMode });
+      return;
+    }
     if (rest === '/messages' && method === 'POST') {
       const body = await readJson(request);
       const entry = session.sendUserMessage(body.text);

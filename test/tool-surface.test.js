@@ -17,6 +17,7 @@ const TOOL_NAMES = [
   'mc_cursor',
   'mc_control',
   'wait',
+  'set_continuous_mode',
   'mc_craft',
   'mc_hotbar',
   'mc_furnace',
@@ -36,7 +37,7 @@ const TOOL_NAMES = [
   'ask_user_question',
 ];
 
-test('工具面包含 DSH MC 模式的 27 个工具且顺序一致', () => {
+test('工具面包含 28 个工具且顺序一致', () => {
   const definitions = buildToolDefinitions();
   assert.deepEqual(definitions.map((definition) => definition.name), TOOL_NAMES);
   assert.equal(definitions.some((definition) => definition.name.startsWith('knowledge_')), false);
@@ -57,9 +58,9 @@ test('工具面包含 DSH MC 模式的 27 个工具且顺序一致', () => {
   }
 });
 
-test('all 27 built-in tool descriptions and nested schema descriptions are English', () => {
+test('all built-in tool descriptions and nested schema descriptions are English', () => {
   const definitions = buildToolDefinitions();
-  assert.equal(definitions.length, 27);
+  assert.equal(definitions.length, 28);
   function checkDescriptions(value, path) {
     if (value === null || typeof value !== 'object') return;
     for (const [key, child] of Object.entries(value)) {
