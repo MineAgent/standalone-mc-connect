@@ -559,7 +559,7 @@ test('SessionLua 超时会重置进程并丢失共享状态', { skip }, async ()
     assert.equal(timedOut.ok, false);
     assert.equal(timedOut.timedOut, true);
     assert.equal(timedOut.aborted, false);
-    assert.match(timedOut.error, /超过 100 ms/);
+    assert.match(timedOut.error, /exceeded 100 ms/);
 
     await eventually(() => exits.length > 0);
     assert.equal(exits[0].kind, 'reset');
@@ -595,7 +595,7 @@ test('SessionLua 取消会终止脚本并重置', { skip }, async () => {
     assert.equal(result.ok, false);
     assert.equal(result.aborted, true);
     assert.equal(result.timedOut, false);
-    assert.match(result.error, /已取消/);
+    assert.match(result.error, /was cancelled/);
 
     await eventually(() => exits.length > 0);
     assert.equal(exits[0].kind, 'reset');

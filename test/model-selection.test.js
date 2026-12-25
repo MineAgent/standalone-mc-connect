@@ -94,15 +94,15 @@ test('在开始会话时选择模型；两个会话分别使用各自模型的�
     const bId = b.data.model.id;
     const sessionA = await json('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({ modelId: aId }),
+      body: JSON.stringify({ modelId: aId, eventPort: await freePort() }),
     });
     const sessionB = await json('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({ modelId: bId }),
+      body: JSON.stringify({ modelId: bId, eventPort: await freePort() }),
     });
     assert.equal(sessionA.data.session.model.id, aId);
     assert.equal(sessionA.data.session.imagePolicy, true);
-    assert.match(sessionA.data.session.systemPrompt, /你正在操控本机的 Minecraft/);
+    assert.match(sessionA.data.session.systemPrompt, /You are controlling the local Minecraft/);
     assert.equal(sessionA.data.session.systemPrompt.includes('你只有下面这些游戏工具'), false);
     assert.equal(sessionB.data.session.model.id, bId);
     assert.equal(sessionB.data.session.imagePolicy, false);
@@ -173,7 +173,7 @@ test('在开始会话时选择模型；两个会话分别使用各自模型的�
     );
     const sessionC = await json('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({ modelId: aId, promptId }),
+      body: JSON.stringify({ modelId: aId, promptId, eventPort: await freePort() }),
     });
     assert.equal(sessionC.status, 200);
     assert.equal(sessionC.data.session.systemPrompt, 'CUSTOM SYSTEM PROMPT：只按我的规则行动。');
@@ -200,7 +200,7 @@ test('在开始会话时选择模型；两个会话分别使用各自模型的�
     );
     const sessionD = await json('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({ modelId: aId, promptId }),
+      body: JSON.stringify({ modelId: aId, promptId, eventPort: await freePort() }),
     });
     assert.equal(sessionD.data.session.systemPrompt, '更新后的系统 prompt。');
     const deletePrompt = await json(`/api/prompts/${promptId}`, { method: 'DELETE' });
@@ -212,7 +212,7 @@ test('在开始会话时选择模型；两个会话分别使用各自模型的�
     );
     const deletedPrompt = await json('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({ modelId: aId, promptId }),
+      body: JSON.stringify({ modelId: aId, promptId, eventPort: await freePort() }),
     });
     assert.equal(deletedPrompt.status, 400);
     const promptSettings = await json('/api/settings');

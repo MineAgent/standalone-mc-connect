@@ -137,7 +137,7 @@ test('真实后台 mc_request 完成后唤醒 Agent，服务侧不需要额外�
     );
     assert.match(context.content[0].text, /"x":7/);
     const raw = await (await fetch(`${env.base}/api/sessions/${id}/log`)).text();
-    assert.match(raw, /后台工具 mc_request/);
+    assert.match(raw, /Background tool mc_request/);
     assert.equal(env.messages.at(-1).at(-1).role, 'user');
     assert.match(env.messages.at(-1).at(-1).content, /"x":7/);
   } finally {

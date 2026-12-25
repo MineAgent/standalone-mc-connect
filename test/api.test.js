@@ -134,7 +134,7 @@ test('3423 API：设置不回传 Key，会话不删除，聊天与提问走同�
     assert.equal(initialSettings.data.settings.models[0].hasApiKey, false);
     assert.equal(initialSettings.data.settings.models[0].ready, false);
     assert.equal(initialSettings.data.settings.defaultPrompt.name, '默认 prompt');
-    assert.match(initialSettings.data.settings.defaultPrompt.content, /你正在操控本机的 Minecraft/);
+    assert.match(initialSettings.data.settings.defaultPrompt.content, /You are controlling the local Minecraft/);
     assert.equal((await json('/api/status')).data.modelConfigured, false);
     const noModel = await json('/api/sessions', {
       method: 'POST',

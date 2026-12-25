@@ -43,6 +43,50 @@ function settings(enabled = true) {
   return { value: { eventDeliveryEnabled: enabled } };
 }
 
+test('subscription termination translates built-in reasons only at the model boundary', async () => {
+  const hub = new EventHub({
+    host: '127.0.0.1', port: 3422, batchWindowMs: 20,
+    baseUrl: 'http://127.0.0.1:1', luaCommand: 'lua', settings: settings(),
+  });
+  for (const [reason, expected] of [
+    ['达到 max_events', 'max_events reached'],
+    ['达到 duration_seconds', 'duration_seconds reached'],
+    ['用户在网页关闭了事件投递', 'event delivery disabled by the user in the web UI'],
+    ['高级 Lua 进程退出（code 1, signal null）', 'Advanced Lua process exited (code 1, signal null)'],
+    ['外部原因原文', '外部原因原文'],
+  ]) {
+    const injected = [];
+    let callbackReason;
+    const subscription = {
+      id: 'boundary', session: fakeSession('boundary', injected, []), mode: 'advanced',
+      lua: {
+        async endHandler(options) { callbackReason = options.reason; },
+        async dispose() {},
+      },
+    };
+    await hub.endSubscription(subscription, reason, { notify: true });
+    assert.equal(callbackReason, reason);
+    assert.equal(injected[0].content[0].text,
+      `Minecraft event subscription boundary has ended (${expected}). No more events will be received for this subscription. Call subscribe_mc_event again to resume monitoring.`);
+  }
+});
+
+test('advanced event wrappers and truncation are English while external text is preserved', () => {
+  const hub = new EventHub({
+    host: '127.0.0.1', port: 3422, batchWindowMs: 20,
+    baseUrl: 'http://127.0.0.1:1', luaCommand: 'lua', settings: settings(),
+  });
+  const injected = [];
+  const subscription = { id: 's', session: fakeSession('s', injected, []), delivered: 0 };
+  hub.advancedSend(subscription, '外部游戏文本' + 'x'.repeat(20_000));
+  assert.match(injected[0].content[0].text, /untrusted in-game data/);
+  assert.match(injected[0].content[0].text, /外部游戏文本/);
+  assert.match(injected[0].content[0].text, /Content too long; truncated to 20000 characters/);
+  hub.advancedForward(subscription, { type: 'chat', message: '原样保留' });
+  assert.match(injected[1].content[0].text, /untrusted game data/);
+  assert.match(injected[1].content[0].text, /原样保留/);
+});
+
 test('common 订阅按批接收游戏事件，关闭监听端口且不把事件当作用户消息', async () => {
   const port = await freePort();
   const hub = new EventHub({
@@ -81,7 +125,7 @@ test('common 订阅按批接收游戏事件，关闭监听端口且不把事件�
     assert.equal(injected[0].source.subscriptionId, result.subscription_id);
     assert.match(injected[0].content[0].text, /hello/);
     assert.doesNotMatch(injected[0].content[0].text, /player_hurt/);
-    assert.match(injected[0].content[0].text, /不可信/);
+    assert.match(injected[0].content[0].text, /untrusted/);
     await hub.stopSession('s1', '测试结束', false);
     await waitFor(() => !hub.listening);
     assert.equal(session.getSubscription(), undefined);
@@ -194,7 +238,7 @@ test('事件总开关关闭后不能开始订阅', async () => {
         durationSeconds: 0,
         maxEvents: 0,
       }),
-      (error) => error instanceof EventError && /总开关/.test(error.message),
+      (error) => error instanceof EventError && /Event delivery is currently disabled/.test(error.message),
     );
   } finally {
     await hub.dispose();

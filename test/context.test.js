@@ -22,6 +22,28 @@ function setup() {
   return { root, log };
 }
 
+test('built-in missing-result and image-only model messages are English', () => {
+  const { root, log } = setup();
+  try {
+    log.append({
+      type: 'assistant_message', content: [],
+      tool_calls: [
+        { id: 'missing', name: 'image_tool', arguments: '{}' },
+        { id: 'image', name: 'image_tool', arguments: '{}' },
+      ],
+    });
+    log.append({
+      type: 'tool_result', callId: 'image', name: 'image_tool', status: 'ok',
+      content: [log.saveImage(PNG, 'image/png')],
+    });
+    const { messages } = buildModelContext(log, { imagesEnabled: true });
+    assert.equal(messages[2].content, 'Tool result missing: the service was interrupted before it returned.');
+    assert.equal(messages[4].content[0].text, '(The tool returned an image.)');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('上下文只从日志构造，并包含工具调用、结果和图片引用', () => {
   const { root, log } = setup();
   try {

@@ -128,7 +128,7 @@ test('加载时给缺失结果的工具调用补结果未知，不删除已有�
     assert.equal(loaded.repaired, 1);
     const result = loaded.entries.find((entry) => entry.type === 'tool_result' && entry.callId === 'missing');
     assert.equal(result.status, 'unknown');
-    assert.match(result.content[0].text, /不知道/);
+    assert.match(result.content[0].text, /unknown whether this action was executed/);
     assert.equal(loaded.entries[0].type, 'assistant_message');
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -201,6 +201,8 @@ test('重启后未结束的后台任务和订阅补一条丢失说明，且不�
     assert.ok(notice);
     assert.match(notice.content[0].text, /job-1/);
     assert.match(notice.content[0].text, /sub-1/);
+    assert.match(notice.content[0].text, /They will not be restored or produce further results/);
+    assert.doesNotMatch(notice.content[0].text, /[\u3400-\u9fff]/);
     const again = SessionLog.load(log.dir);
     assert.equal(
       again.entries.filter(

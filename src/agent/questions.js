@@ -18,56 +18,56 @@ export class QuestionError extends Error {
  */
 export function normalizeQuestions(questions) {
   if (!Array.isArray(questions) || questions.length === 0) {
-    throw new QuestionError('questions 必须是非空数组。');
+    throw new QuestionError('questions must be a non-empty array.');
   }
-  if (questions.length > 20) throw new QuestionError('一次最多询问 20 个问题。');
+  if (questions.length > 20) throw new QuestionError('At most 20 questions may be asked at once.');
   const ids = new Set();
   const result = [];
   for (const item of questions) {
     if (item === null || typeof item !== 'object' || Array.isArray(item)) {
-      throw new QuestionError('每个问题必须是对象。');
+      throw new QuestionError('Each question must be an object.');
     }
     const id = typeof item.id === 'string' ? item.id.trim() : '';
     const question = typeof item.question === 'string' ? item.question.trim() : '';
-    if (id.length === 0 || id.length > 100) throw new QuestionError('问题 id 必须是非空字符串且不超过 100 字符。');
-    if (ids.has(id)) throw new QuestionError(`问题 id 重复：${id}`);
+    if (id.length === 0 || id.length > 100) throw new QuestionError('Question id must be a non-empty string of at most 100 characters.');
+    if (ids.has(id)) throw new QuestionError(`Duplicate question id: ${id}`);
     ids.add(id);
     if (question.length === 0 || question.length > 2_000) {
-      throw new QuestionError(`问题 ${id} 的 question 不能为空且不能超过 2000 字符。`);
+      throw new QuestionError(`The question field for ${id} must not be empty or exceed 2000 characters.`);
     }
     const normalized = { id, question };
     if (item.header !== undefined) {
       if (typeof item.header !== 'string' || item.header.length > 100) {
-        throw new QuestionError(`问题 ${id} 的 header 必须是最多 100 字符的字符串。`);
+        throw new QuestionError(`The header for question ${id} must be a string of at most 100 characters.`);
       }
       normalized.header = item.header;
     }
     if (item.multi_select !== undefined) {
       if (typeof item.multi_select !== 'boolean') {
-        throw new QuestionError(`问题 ${id} 的 multi_select 必须是布尔值。`);
+        throw new QuestionError(`The multi_select field for question ${id} must be a boolean.`);
       }
       normalized.multi_select = item.multi_select;
     }
     if (item.options !== undefined) {
       if (!Array.isArray(item.options) || item.options.length === 0) {
-        throw new QuestionError(`问题 ${id} 的 options 必须是非空数组。`);
+        throw new QuestionError(`The options for question ${id} must be a non-empty array.`);
       }
-      if (item.options.length > 50) throw new QuestionError(`问题 ${id} 最多有 50 个选项。`);
+      if (item.options.length > 50) throw new QuestionError(`Question ${id} must have at most 50 options.`);
       const labels = new Set();
       normalized.options = item.options.map((option) => {
         if (option === null || typeof option !== 'object' || Array.isArray(option)) {
-          throw new QuestionError(`问题 ${id} 的选项必须是对象。`);
+          throw new QuestionError(`Each option for question ${id} must be an object.`);
         }
         const label = typeof option.label === 'string' ? option.label.trim() : '';
         if (label.length === 0 || label.length > 200) {
-          throw new QuestionError(`问题 ${id} 的选项 label 不能为空且不能超过 200 字符。`);
+          throw new QuestionError(`Option labels for question ${id} must not be empty or exceed 200 characters.`);
         }
-        if (labels.has(label)) throw new QuestionError(`问题 ${id} 的选项 label 重复：${label}`);
+        if (labels.has(label)) throw new QuestionError(`Duplicate option label for question ${id}: ${label}`);
         labels.add(label);
         const out = { label };
         if (option.description !== undefined) {
           if (typeof option.description !== 'string' || option.description.length > 500) {
-            throw new QuestionError(`问题 ${id} 的选项 description 必须不超过 500 字符。`);
+            throw new QuestionError(`Option descriptions for question ${id} must be strings of at most 500 characters.`);
           }
           out.description = option.description;
         }

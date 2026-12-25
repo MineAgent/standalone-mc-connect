@@ -8,17 +8,17 @@ const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const METHODS = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 
 const STATUS_HINT = Object.freeze({
-  400: '请求被拒',
-  401: '未授权',
-  403: '禁止访问',
-  404: '路径不存在',
-  405: '方法不允许',
-  409: '客户端没在世界里',
-  413: '请求体过大',
-  429: '请求太频繁',
-  500: '模组内部错误',
-  503: '无法排队',
-  504: '等客户端超时',
+  400: 'Request rejected',
+  401: 'Unauthorized',
+  403: 'Forbidden',
+  404: 'Path not found',
+  405: 'Method not allowed',
+  409: 'Client is not in a world',
+  413: 'Request body too large',
+  429: 'Too many requests',
+  500: 'Internal mod error',
+  503: 'Unable to queue request',
+  504: 'Timed out waiting for the client',
 });
 
 /** Minecraft 侧请求或校验错误，文本直接给模型看。 */
@@ -27,6 +27,33 @@ export class McError extends Error {
     super(message, options);
     this.name = 'McError';
   }
+}
+
+
+/**
+ * 从 Minecraft HTTP 根地址解析默认端口。
+ * @param {string} baseUrl 例如 http://127.0.0.1:3420。
+ * @param {number} [fallback] 地址未写端口时的回退值（默认按 http/https 判断）。
+ * @returns {number} 端口。
+ */
+export function mcPortFromBaseUrl(baseUrl, fallback) {
+  const url = new URL(baseUrl);
+  if (url.port.length > 0) return Number(url.port);
+  if (fallback !== undefined) return fallback;
+  return url.protocol === 'https:' ? 443 : 80;
+}
+
+/**
+ * 把 Minecraft HTTP 根地址改成指定端口，保留协议、主机和路径。
+ * @param {string} baseUrl 原始根地址。
+ * @param {number} port 端口。
+ * @returns {string} 新根地址（去掉末尾斜杠）。
+ */
+export function mcBaseUrlForPort(baseUrl, port) {
+  const url = new URL(baseUrl);
+  url.port = String(port);
+  const path = url.pathname.replace(/\/+$/, '');
+  return `${url.protocol}//${url.host}${path}`;
 }
 
 /**
@@ -65,10 +92,10 @@ export class McClients {
     } catch (error) {
       if (signal?.aborted === true) throw error;
       if (error?.name === 'TimeoutError') {
-        throw new McError(`等待 ${url} 超过 ${timeoutMs}ms 没有响应：命令可能还在游戏里继续执行，稍后可再查询游戏状态核对。`);
+        throw new McError(`No response from ${url} within ${timeoutMs}ms: the command may still be running in the game. Check the game state again later to verify.`);
       }
       const cause = error?.cause?.code ?? error?.message ?? error;
-      throw new McError(`连不上 ${url}：Minecraft 客户端没在运行，或 MGHttpdProvider 没加载。（${cause}）`, {
+      throw new McError(`Cannot connect to ${url}: the Minecraft client is not running, or MGHttpdProvider is not loaded. (${cause})`, {
         cause: error,
       });
     }
@@ -87,11 +114,11 @@ export async function requestBytes(client, path, options = {}) {
   const response = await client.raw(path, rawOptions);
   const declaredLength = Number(response.headers.get('content-length'));
   if (maxBytes !== undefined && Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-    throw new McError(`响应过大（${declaredLength} 字节，上限 ${maxBytes}）。`);
+    throw new McError(`Response too large (${declaredLength} bytes; limit: ${maxBytes}).`);
   }
   const bytes = Buffer.from(await response.arrayBuffer());
   if (maxBytes !== undefined && bytes.length > maxBytes) {
-    throw new McError(`响应过大（${bytes.length} 字节，上限 ${maxBytes}）。`);
+    throw new McError(`Response too large (${bytes.length} bytes; limit: ${maxBytes}).`);
   }
   const contentType = (response.headers.get('content-type') ?? '').trim();
   if (!response.ok) {
@@ -100,7 +127,7 @@ export async function requestBytes(client, path, options = {}) {
     const detail = bytes.toString('utf8').trim();
     const lines = [`${statusLine}${hint ? ` ${hint}` : ''}`];
     if (contentType.length > 0) lines.push(`content-type: ${contentType}`);
-    lines.push('', detail.length > 0 ? detail : '(空响应)');
+    lines.push('', detail.length > 0 ? detail : '(empty response)');
     throw new McError(lines.join('\n'));
   }
   return { response, bytes, contentType };
@@ -125,17 +152,17 @@ export async function requestText(client, path, options = {}) {
  */
 export function parseHeaderLines(lines) {
   if (lines === undefined) return {};
-  if (!Array.isArray(lines)) throw new McError('headers 必须是字符串数组，每项写成 "Name: value"。');
+  if (!Array.isArray(lines)) throw new McError('headers must be an array of strings, each in "Name: value" format.');
   const headers = {};
   for (const line of lines) {
-    if (typeof line !== 'string') throw new McError('headers 的每一项都必须是字符串。');
+    if (typeof line !== 'string') throw new McError('Each entry in headers must be a string.');
     const index = line.indexOf(':');
-    if (index <= 0) throw new McError(`headers 里的 ${JSON.stringify(line)} 不是 "Name: value" 形式。`);
+    if (index <= 0) throw new McError(`Header ${JSON.stringify(line)} is not in "Name: value" format.`);
     const name = line.slice(0, index).trim();
     const value = line.slice(index + 1).trim();
-    if (name.length === 0) throw new McError(`headers 里的 ${JSON.stringify(line)} 缺少头名称。`);
+    if (name.length === 0) throw new McError(`Header ${JSON.stringify(line)} is missing a header name.`);
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
-      throw new McError(`headers 里的头名称 ${JSON.stringify(name)} 含有非法字符。`);
+      throw new McError(`Header name ${JSON.stringify(name)} contains invalid characters.`);
     }
     headers[name] = value;
   }
@@ -150,20 +177,20 @@ export function parseHeaderLines(lines) {
 export function prepareRequest(args) {
   const path = typeof args?.endpoint === 'string' ? args.endpoint.trim() : '';
   if (!path.startsWith('/')) {
-    throw new McError('endpoint 必须以 / 开头（例如 "/aif/info"），不能写完整 URL 或主机名。');
+    throw new McError('endpoint must start with / (for example, "/aif/info"); do not use a full URL or hostname.');
   }
   if (path.includes('\0') || path.includes('\n') || path.includes('\r')) {
-    throw new McError('endpoint 不能包含控制字符。');
+    throw new McError('endpoint must not contain control characters.');
   }
   const method = String(args?.method ?? 'GET').toUpperCase();
   if (!METHODS.includes(method)) {
-    throw new McError(`method 必须是 ${METHODS.join('、')} 之一。`);
+    throw new McError(`method must be one of ${METHODS.join(', ')}.`);
   }
   if (args?.body !== undefined && (method === 'GET' || method === 'HEAD')) {
-    throw new McError(`${method} 请求不能带 body。`);
+    throw new McError(`${method} requests must not include a body.`);
   }
   if (args?.body !== undefined && typeof args.body !== 'string') {
-    throw new McError('body 必须是字符串。');
+    throw new McError('body must be a string.');
   }
   const headers = parseHeaderLines(args?.headers);
   const hasContentType = Object.keys(headers).some((name) => name.toLowerCase() === 'content-type');
@@ -174,7 +201,7 @@ export function prepareRequest(args) {
   }
   const responseType = args?.responseType ?? 'auto';
   if (!['auto', 'text', 'image', 'base64'].includes(responseType)) {
-    throw new McError('responseType 必须是 auto、text、image 或 base64 之一。');
+    throw new McError('responseType must be one of auto, text, image, or base64.');
   }
   return { path, method, body: args?.body, headers, responseType };
 }
@@ -199,7 +226,7 @@ export async function executeRequest(client, request, signal, saveImage) {
   const normalizedType = type.toLowerCase();
   const isImage = normalizedType.startsWith('image/');
   if (request.responseType === 'image' && !isImage) {
-    throw new McError(`响应不是图片（content-type: ${type || '未提供'}）。`);
+    throw new McError(`Response is not an image (content-type: ${type || 'not provided'}).`);
   }
   if (request.responseType === 'base64') {
     return { content: [{ type: 'text', text: bytes.toString('base64') }] };
@@ -209,11 +236,11 @@ export async function executeRequest(client, request, signal, saveImage) {
     const saved = saveImage(bytes, mediaType);
     return {
       content: [
-        { type: 'text', text: `${statusLine}，${bytes.length} 字节${type ? `（${type}）` : ''}` },
+        { type: 'text', text: `${statusLine}, ${bytes.length} bytes${type ? ` (${type})` : ''}` },
         saved,
       ],
     };
   }
   const text = bytes.toString('utf8');
-  return { content: [{ type: 'text', text: text.length > 0 ? text : `${statusLine}（空响应）` }] };
+  return { content: [{ type: 'text', text: text.length > 0 ? text : `${statusLine} (empty response)` }] };
 }

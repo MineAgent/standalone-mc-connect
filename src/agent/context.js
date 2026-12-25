@@ -85,7 +85,7 @@ function toolResultToModel(log, result, imagesEnabled) {
   if (images.length === 0) return { toolText, visualMessage: undefined };
   const parts = [];
   if (toolText.length > 0) parts.push({ type: 'text', text: toolText });
-  else parts.push({ type: 'text', text: '（工具返回了图片）' });
+  else parts.push({ type: 'text', text: '(The tool returned an image.)' });
   for (const image of images) parts.push(imagePart(log, image));
   return {
     toolText,
@@ -156,7 +156,7 @@ export function buildModelContext(log, options = {}) {
           messages.push({
             role: 'tool',
             tool_call_id: call.id,
-            content: '工具结果缺失：服务在返回前中断。',
+            content: 'Tool result missing: the service was interrupted before it returned.',
           });
           continue;
         }

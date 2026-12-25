@@ -343,6 +343,17 @@ export function createHttpServer(app) {
       sendJson(response, 200, { session: session.snapshot() });
       return;
     }
+    if (rest === '/event-port' && method === 'PUT') {
+      const body = await readJson(request);
+      const updated = await app.sessions.setEventPort(sessionId, body.eventPort);
+      sendJson(response, 200, { session: updated.snapshot() });
+      return;
+    }
+    if (rest === '/event-port' && method === 'DELETE') {
+      const updated = await app.sessions.releaseEventPort(sessionId);
+      sendJson(response, 200, { session: updated.snapshot() });
+      return;
+    }
     if (rest === '/messages' && method === 'POST') {
       const body = await readJson(request);
       const entry = session.sendUserMessage(body.text);

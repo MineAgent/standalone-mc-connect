@@ -147,7 +147,7 @@ test('超时会终止进程并清理临时目录', { skip }, async () => {
   const result = await run('while true do end', { timeoutMs: 100 });
   assert.equal(result.ok, false);
   assert.equal(result.timedOut, true);
-  assert.match(result.error, /超过 100 ms/);
+  assert.match(result.error, /exceeded 100 ms/);
   assertNoNewTempDirs();
 });
 
@@ -158,7 +158,7 @@ test('AbortSignal 会取消脚本', { skip }, async () => {
   const result = await pending;
   assert.equal(result.ok, false);
   assert.equal(result.aborted, true);
-  assert.match(result.error, /已取消/);
+  assert.match(result.error, /was cancelled/);
   assertNoNewTempDirs();
 });
 
@@ -201,7 +201,7 @@ test('os.sleep 可以被超时终止', { skip }, async () => {
   const result = await run('os.sleep(10)', { timeoutMs: 100 });
   assert.equal(result.ok, false);
   assert.equal(result.timedOut, true);
-  assert.match(result.error, /超过 100 ms/);
+  assert.match(result.error, /exceeded 100 ms/);
   assertNoNewTempDirs();
 });
 

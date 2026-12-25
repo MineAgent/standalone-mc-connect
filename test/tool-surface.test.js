@@ -57,6 +57,38 @@ test('工具面包含 DSH MC 模式的 27 个工具且顺序一致', () => {
   }
 });
 
+test('all 27 built-in tool descriptions and nested schema descriptions are English', () => {
+  const definitions = buildToolDefinitions();
+  assert.equal(definitions.length, 27);
+  function checkDescriptions(value, path) {
+    if (value === null || typeof value !== 'object') return;
+    for (const [key, child] of Object.entries(value)) {
+      if (key === 'description' && typeof child === 'string') {
+        assert.match(child, /[A-Za-z]/, `${path}.${key}`);
+        const text = path === 'mc_player' ? child.replace('未选中', '') : child;
+        assert.doesNotMatch(text, /\p{Script=Han}/u, `${path}.${key}`);
+      } else {
+        checkDescriptions(child, `${path}.${key}`);
+      }
+    }
+  }
+  for (const definition of definitions) {
+    assert.equal(typeof definition.description, 'string', definition.name);
+    checkDescriptions(definition, definition.name);
+    assert.equal(definition.parameters.additionalProperties, false, definition.name);
+  }
+  const byName = new Map(definitions.map((definition) => [definition.name, definition]));
+  assert.match(byName.get('mc_player').description, /`未选中`/);
+  assert.deepEqual(byName.get('wait').parameters.required, ['waitMs']);
+  const waitMs = byName.get('wait').parameters.properties.waitMs;
+  assert.equal(waitMs.minimum, 1);
+  assert.equal(waitMs.maximum, 90_000);
+  assert.equal(byName.get('mc_run_lua').parameters.properties.script.maxLength, 65_536);
+  const questions = byName.get('ask_user_question').parameters.properties.questions;
+  assert.equal(questions.items.additionalProperties, true);
+  assert.equal(questions.items.properties.options.items.additionalProperties, true);
+});
+
 test('新会话保存完整工具快照，旧会话的快照不被改写', () => {
   const root = mkdtempSync(join(tmpdir(), 'mineagent-mc-tool-surface-test-'));
   try {

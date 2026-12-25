@@ -92,9 +92,11 @@ test('流式文本和分片工具调用能够完整组装', async () => {
       arguments: '{"endpoint":"/aif/info"}',
     }]);
     assert.equal(result.finishReason, 'tool_calls');
+    assert.deepEqual(result.usage, { prompt_tokens: 10 });
     assert.equal(requestBodies[0].url, '/v1/chat/completions');
     assert.equal(requestBodies[0].headers.authorization, 'Bearer secret-key');
     assert.equal(requestBodies[0].body.stream, true);
+    assert.deepEqual(requestBodies[0].body.stream_options, { include_usage: true });
     assert.equal(requestBodies[0].body.tools[0].function.name, 'mc_request');
   } finally {
     await server.close();

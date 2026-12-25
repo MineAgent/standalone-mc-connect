@@ -117,7 +117,7 @@ test('mc_request 异步返回回执，完成结果可从后台任务取得', asy
       callId: 'call-1',
       signal: new AbortController().signal,
     });
-    assert.match(result.content[0].text, /已提交 mc_request/);
+    assert.match(result.content[0].text, /Submitted mc_request/);
     const job = session.jobs.get(result.meta.jobId);
     const completed = await job.promise;
     assert.match(completed.content[0].text, /"x":1/);
@@ -217,7 +217,7 @@ test('get_mc_event_types 读取本地事件目录，无法连接时退回已知�
     callId: 'c',
     signal: new AbortController().signal,
   });
-  assert.match(fallback.content[0].text, /已知事件类型/);
+  assert.match(fallback.content[0].text, /Known event types/);
 });
 
 test('wait 的回执 id 与后台任务对应，非法时长不提交', async () => {

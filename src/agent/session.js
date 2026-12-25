@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events';
 import { buildModelContext } from './context.js';
 import { normalizeAnswers } from './questions.js';
 import { streamChat } from '../llm/client.js';
+import { normalizeTokenUsage } from '../llm/usage.js';
 
 /**
  * 会话操作错误，会作为 API 错误返回。
@@ -22,7 +23,7 @@ export class SessionError extends Error {
  * 用户取消提问时，工具调用以错误结束，但模型可以继续处理别的选择。
  */
 export class QuestionCanceledError extends Error {
-  constructor(message = '用户取消了提问。') {
+  constructor(message = 'The user canceled the question.') {
     super(message);
     this.name = 'QuestionCanceledError';
   }
@@ -100,15 +101,19 @@ export class AgentSession extends EventEmitter {
    * @param {import('../settings.js').Settings} options.settings 设置。
    * @param {object} options.tools 工具运行时。
    * @param {object} options.eventHub 事件总线。
+   * @param {string} [options.mcBaseUrl] 本会话的 Minecraft HTTP 根地址。
+   * @param {number} [options.defaultMcPort] 旧会话未写入 mcPort 时的默认端口。
    * @param {object} [options.logger] 控制台日志。
    * @param {typeof streamChat} [options.llmCall] 测试注入。
    */
-  constructor({ log, settings, tools, eventHub, logger, llmCall = streamChat }) {
+  constructor({ log, settings, tools, eventHub, mcBaseUrl, defaultMcPort = 3420, logger, llmCall = streamChat }) {
     super();
     this.log = log;
     this.settings = settings;
     this.tools = tools;
     this.eventHub = eventHub;
+    this.defaultMcPort = defaultMcPort;
+    this.mcBaseUrl = mcBaseUrl ?? `http://127.0.0.1:${log.mcPort ?? defaultMcPort}`;
     this.logger = logger;
     this.llmCall = llmCall;
 
@@ -117,6 +122,7 @@ export class AgentSession extends EventEmitter {
     this.abortController = undefined;
     this.pendingInputs = [];
     this.stopping = false;
+    this.releasingPort = false;
     this.stopRequested = false;
     this.status = 'idle';
     this.lastError = undefined;
@@ -135,6 +141,63 @@ export class AgentSession extends EventEmitter {
   /** 会话 id。 */
   get id() {
     return this.log.id;
+  }
+
+  /** 本会话使用的 Minecraft HTTP 端口；旧会话回退默认端口。 */
+  get mcPort() {
+    return this.log.mcPort ?? this.defaultMcPort;
+  }
+
+  /** 本会话绑定的事件接收端口；null 表示未设置。 */
+  get eventPort() {
+    return this.log.eventPort;
+  }
+
+  /** 事件端口是否可用。 */
+  get portReady() {
+    return Number.isInteger(this.log.eventPort);
+  }
+
+  /** 检查继续运行前事件端口已经设置。 */
+  #requirePort() {
+    if (this.releasingPort) throw new SessionError('会话正在释放事件端口，请稍后再试。', 409);
+    if (!this.portReady) {
+      throw new SessionError('This session has no event receiving port configured. Set the port before continuing.', 409);
+    }
+  }
+
+  /**
+   * 更新本会话的事件端口并通知页面；端口占用由 SessionManager 管理。
+   * @param {number | null} port 新端口或 null。
+   * @returns {object} 日志记录。
+   */
+  setEventPort(port) {
+    const entry = this.log.setEventPort(port);
+    this.emit('event', {
+      type: 'ports',
+      mcPort: this.mcPort,
+      eventPort: this.eventPort,
+      portReady: this.portReady,
+    });
+    return entry;
+  }
+
+  /**
+   * 释放本会话的事件端口；有事件订阅时先结束订阅。
+   * @returns {Promise<void>}
+   */
+  async releaseEventPort() {
+    if (this.releasingPort || this.stopping || this.active || this.jobs.size > 0 || this.pendingQuestion !== undefined) {
+      throw new SessionError('会话正在运行，请先停止当前活动再释放事件端口。', 409);
+    }
+    if (!this.portReady) return;
+    this.releasingPort = true;
+    try {
+      await this.eventHub.stopSession(this.id, '释放事件端口', false);
+      this.setEventPort(null);
+    } finally {
+      this.releasingPort = false;
+    }
   }
 
   /**
@@ -189,7 +252,7 @@ export class AgentSession extends EventEmitter {
    * 没有运行中任务时启动一次 Agent 运行。
    */
   kick() {
-    if (this.stopping || this.active) return;
+    if (this.stopping || this.active || this.releasingPort || !this.portReady) return;
     const controller = new AbortController();
     this.active = true;
     this.abortController = controller;
@@ -352,6 +415,7 @@ export class AgentSession extends EventEmitter {
           throw new SessionError(message, 502);
         }
         this.streamId = undefined;
+        const usage = normalizeTokenUsage(result.usage);
         const assistantEntry = this.log.append({
           type: 'assistant_message',
           id: randomUUID(),
@@ -363,6 +427,7 @@ export class AgentSession extends EventEmitter {
             arguments: call.arguments,
           })),
           ...(result.reasoning.length > 0 ? { reasoning: result.reasoning } : {}),
+          ...(usage === undefined ? {} : { usage }),
           model: model.model,
         });
         let aborted = false;
@@ -424,7 +489,7 @@ export class AgentSession extends EventEmitter {
     const calls = assistantEntry.tool_calls;
     const canceledContent = [{
       type: 'text',
-      text: '用户停止了当前活动；该工具调用未执行或已中断，不能假定它已经生效或没有生效。',
+      text: 'The user stopped the current activity; this tool call was not executed or was interrupted. Do not assume that it took effect or that it had no effect.',
     }];
     for (let index = 0; index < calls.length; index += 1) {
       const call = calls[index];
@@ -439,12 +504,12 @@ export class AgentSession extends EventEmitter {
         const raw = typeof call.arguments === 'string' ? call.arguments.trim() : '';
         args = raw.length === 0 ? {} : JSON.parse(raw);
         if (args === null || typeof args !== 'object' || Array.isArray(args)) {
-          throw new Error('工具参数必须是 JSON 对象。');
+          throw new Error('Tool arguments must be a JSON object.');
         }
       } catch (error) {
         this.#appendToolResult(call, 'error', [{
           type: 'text',
-          text: `工具参数不是合法 JSON 对象：${errorText(error)}`,
+          text: `Tool arguments are not a valid JSON object: ${errorText(error)}`,
         }]);
         continue;
       }
@@ -505,6 +570,7 @@ export class AgentSession extends EventEmitter {
       throw new SessionError('消息不能为空。', 400);
     }
     if (text.length > 32_000) throw new SessionError('消息不能超过 32000 字符。', 400);
+    this.#requirePort();
     this.#usableModel();
     if (this.active) {
       const pending = this.log.appendPendingUserMessage(text);
@@ -569,10 +635,11 @@ export class AgentSession extends EventEmitter {
    * @returns {{id: string, promise: Promise<void>}} 任务。
    */
   startJob(name, runner, options = {}) {
-    if (this.stopping) throw new SessionError('会话正在停止，不能启动后台任务。', 409);
+    if (this.stopping) throw new SessionError('The session is stopping; background jobs cannot be started.', 409);
+    this.#requirePort();
     if (options.wait === true) {
       if (this.waitJobId !== undefined && this.jobs.has(this.waitJobId)) {
-        throw new SessionError('当前会话已有一个等待中的 wait 定时器，请等它到点后再调用。', 409);
+        throw new SessionError('This session already has a pending wait timer. Wait for it to finish before calling again.', 409);
       }
     }
     const id = jobIdFor(this.jobs);
@@ -595,7 +662,7 @@ export class AgentSession extends EventEmitter {
       } catch (error) {
         if (controller.signal.aborted) return;
         value = {
-          content: [{ type: 'text', text: `后台工具 ${name} 执行失败：${errorText(error)}` }],
+          content: [{ type: 'text', text: `Background tool ${name} failed: ${errorText(error)}` }],
           failed: true,
         };
       } finally {
@@ -612,7 +679,7 @@ export class AgentSession extends EventEmitter {
       this.injectContext(source, [
         {
           type: 'text',
-          text: `后台工具 ${name}（${id}）${failed ? '失败' : '完成'}：\n\n${text}`,
+          text: `Background tool ${name} (${id}) ${failed ? 'failed' : 'completed'}:\n\n${text}`,
         },
         ...images,
       ]);
@@ -643,7 +710,7 @@ export class AgentSession extends EventEmitter {
         }, waitMs);
         signal.addEventListener('abort', onAbort, { once: true });
       });
-      return { content: [{ type: 'text', text: `等待时间到了（${waitMs}ms）。` }] };
+      return { content: [{ type: 'text', text: `Wait time elapsed (${waitMs}ms).` }] };
     }, { wait: true });
   }
 
@@ -670,7 +737,7 @@ export class AgentSession extends EventEmitter {
    */
   askUser(callId, questions, signal) {
     if (this.pendingQuestion !== undefined) {
-      throw new SessionError('当前会话已有一个待回答的提问。', 409);
+      throw new SessionError('This session already has a question awaiting an answer.', 409);
     }
     if (signal?.aborted) throw abortError();
     const pending = {
@@ -795,8 +862,8 @@ export class AgentSession extends EventEmitter {
       [{
         type: 'text',
         text: isUserStop
-          ? '用户停止了会话当前活动。正在进行的模型请求、后台任务、定时器、事件订阅和待回答提问已停止，已经发生的游戏动作不会撤销。需要继续时再发送新的消息；事件订阅需要重新建立。'
-          : `程序正在关闭（${reason}），会话当前活动已停止；未完成的模型请求、后台任务、定时器、事件订阅和待回答提问不会恢复。已经发生的游戏动作不会撤销。`,
+          ? 'The user stopped the current session activity. Ongoing model requests, background jobs, timers, event subscriptions, and pending questions have been stopped. Game actions that already occurred will not be undone. Send a new message to continue; event subscriptions must be re-established.'
+          : `The application is shutting down (${reason === '服务关闭' ? 'service shutdown' : reason}), and current session activity has stopped. Unfinished model requests, background jobs, timers, event subscriptions, and pending questions will not be restored. Game actions that already occurred will not be undone.`,
       }],
     );
     this.lastError = undefined;
@@ -822,6 +889,9 @@ export class AgentSession extends EventEmitter {
           : 'idle';
     return {
       ...this.log.summary(),
+      mcPort: this.mcPort,
+      eventPort: this.eventPort,
+      portReady: this.portReady,
       systemPrompt: this.log.header.systemPrompt,
       imagePolicy: this.log.header.imagePolicy === true,
       entries: this.log.entries,

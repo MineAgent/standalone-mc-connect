@@ -24,7 +24,7 @@ test('首次启动有一个未配置 Key 的默认模型；设置对外不含 AP
     assert.equal('apiKey' in view.models[0], false);
     assert.deepEqual(view.prompts, []);
     assert.equal(view.defaultPrompt.name, '默认 prompt');
-    assert.match(view.defaultPrompt.content, /你正在操控本机的 Minecraft/);
+    assert.match(view.defaultPrompt.content, /You are controlling the local Minecraft/);
     assert.equal(view.models[0].reasoningEffort, '');
   } finally {
     rmSync(root, { recursive: true, force: true });

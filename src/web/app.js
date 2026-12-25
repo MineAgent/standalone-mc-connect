@@ -13,6 +13,7 @@ const state = {
   editingModelId: null, deletingModelId: null, newSessionModelId: null,
   newSessionLoading: false, newSessionLoaded: false, newSessionVersion: 0,
   editingPromptId: null, deletingPromptId: null, newSessionPromptId: '', promptBusy: false,
+  portBusy: false,
 };
 
 const statusLabels = { idle: '准备就绪', running: '正在运行', waiting_user: '等待你的回答', error: '运行出错' };
@@ -236,6 +237,9 @@ function renderServiceStatus() {
     setService('event', label, kind, listener.error || listener.address || '');
     const parts = [label];
     if (listener.address) parts.push(`监听地址：${listener.address}`);
+    else if (Array.isArray(listener.addresses) && listener.addresses.length > 0) {
+      parts.push(`监听地址：${listener.addresses.join('、')}`);
+    }
     if (listener.error) parts.push(`错误：${listener.error}`);
     $('settings-listener').textContent = parts.join('\n');
   }
@@ -311,8 +315,10 @@ function updateSummary(snapshot) {
   const summary = {
     id: snapshot.id, title: snapshot.title, createdAt: snapshot.createdAt,
     updatedAt: snapshot.updatedAt, entryCount: snapshot.entryCount ?? snapshot.entries.length,
+    contextTokens: snapshot.contextTokens ?? null,
     imagePolicy: snapshot.imagePolicy, modelId: snapshot.model?.id,
     modelName: snapshot.model?.name, modelReady: snapshot.model?.ready,
+    mcPort: snapshot.mcPort, eventPort: snapshot.eventPort, portReady: snapshot.portReady,
   };
   const index = state.sessions.findIndex((item) => item.id === snapshot.id);
   if (index === -1) state.sessions.unshift(summary);
@@ -358,6 +364,9 @@ async function selectSession(id, initialSnapshot) {
   $('session-title').textContent = state.sessions.find((session) => session.id === id)?.title || '正在读取会话…';
   $('session-model').textContent = '正在读取会话模型…';
   $('session-image-support').hidden = true;
+  renderPortControls();
+  const contextUsage = $('context-usage');
+  if (contextUsage) { contextUsage.hidden = true; contextUsage.textContent = ''; }
   $('run-badge').textContent = '正在加载';
   $('run-badge').className = 'badge';
   $('activity-detail').hidden = true;
@@ -462,6 +471,16 @@ function handleEvent(event) {
         renderSessionHeader();
       }
       break;
+    case 'ports':
+      if (state.snapshot) {
+        state.snapshot.mcPort = event.mcPort;
+        state.snapshot.eventPort = event.eventPort;
+        state.snapshot.portReady = event.portReady;
+        updateSummary(state.snapshot);
+        renderSessionHeader();
+        updateComposer();
+      }
+      break;
     case 'error':
       notify(event.message || '会话发生错误。', 'error');
       break;
@@ -485,6 +504,9 @@ function addEntry(entry) {
     state.snapshot.running = true;
   }
   if (entry.type === 'assistant_message') {
+    if (Number.isInteger(entry.usage?.promptTokens) && entry.usage.promptTokens >= 0) {
+      state.snapshot.contextTokens = entry.usage.promptTokens;
+    }
     const streamId = entry.streamId && state.streams.has(entry.streamId)
       ? entry.streamId
       : (!entry.streamId && state.streams.size === 1 ? state.streams.keys().next().value : null);
@@ -512,6 +534,10 @@ async function createSession(event) {
   try {
     const body = { modelId: model.id };
     if (state.settings.prompts.some((prompt) => prompt.id === state.newSessionPromptId)) body.promptId = state.newSessionPromptId;
+    const mcPortText = $('new-session-mc-port').value.trim();
+    const eventPortText = $('new-session-event-port').value.trim();
+    if (mcPortText.length > 0) body.mcPort = Number(mcPortText);
+    if (eventPortText.length > 0) body.eventPort = Number(eventPortText);
     const { session } = await api('/api/sessions', { method: 'POST', body });
     if (!session?.id) throw new Error('新建会话未返回有效的会话编号。');
     try { localStorage.setItem('mineagent.lastModel', model.id); } catch { /* Optional preference. */ }
@@ -534,9 +560,26 @@ function renderCurrentSession() {
   renderServiceStatus();
 }
 
+function renderContextUsage() {
+  const element = $('context-usage');
+  if (!element) return;
+  const tokens = state.snapshot?.contextTokens;
+  if (!Number.isInteger(tokens) || tokens < 0) {
+    element.hidden = true;
+    element.textContent = '';
+    return;
+  }
+  const k = tokens / 1_000;
+  const rounded = k >= 100 ? Math.round(k) : Math.round(k * 10) / 10;
+  element.hidden = false;
+  element.textContent = `上下文 ${rounded}K`;
+  element.title = `最近一次模型请求的上下文用量：${tokens.toLocaleString('zh-CN')} tokens`;
+}
+
 function renderSessionHeader() {
   const snapshot = state.snapshot;
   if (!snapshot) return;
+  renderContextUsage();
   $('session-title').textContent = snapshot.title || '新会话';
   const model = snapshot.model;
   $('session-model').textContent = model ? `${model.name || model.model || '会话模型'}${model.ready ? '' : ' · 不可用'}` : '会话模型缺失';
@@ -568,6 +611,7 @@ function renderSessionHeader() {
   if (Array.isArray(snapshot.jobs) && snapshot.jobs.length) {
     detail.push(`后台任务：${snapshot.jobs.map((job) => `${job.name || job.id}（${timeText(job.startedAt)}）`).join('、')}`);
   }
+  renderPortControls();
   const subscription = snapshot.subscription;
   if (subscription) {
     detail.push(`事件订阅 · ${subscription.mode || '监听'} · 收到 ${subscription.received ?? 0} / 已投递 ${subscription.delivered ?? 0} / 待处理 ${subscription.pending ?? 0} / 丢弃 ${subscription.dropped ?? 0}`);
@@ -576,6 +620,115 @@ function renderSessionHeader() {
   $('activity-detail').textContent = detail.join('　·　');
   $('activity-detail').hidden = detail.length === 0;
   renderModelAvailability();
+}
+
+function portStateReady(snapshot) {
+  return snapshot !== null && snapshot !== undefined && Number.isInteger(snapshot.eventPort);
+}
+
+function renderPortControls() {
+  const snapshot = state.snapshot;
+  const ports = $('session-ports');
+  const release = $('release-port');
+  const set = $('set-port');
+  if (!ports || !release || !set) return;
+  if (!snapshot) {
+    ports.hidden = true;
+    release.hidden = true;
+    set.hidden = true;
+    return;
+  }
+  const ready = portStateReady(snapshot);
+  ports.hidden = false;
+  ports.textContent = ready
+    ? `MC 端口 ${snapshot.mcPort ?? '默认'} · 事件端口 ${snapshot.eventPort}`
+    : `MC 端口 ${snapshot.mcPort ?? '默认'} · 事件端口未设置`;
+  ports.classList.toggle('unavailable', !ready);
+  ports.title = ready
+    ? '当前会话访问 Minecraft HTTP 与接收游戏事件使用的端口'
+    : '请先设置事件接收端口再继续会话';
+  release.hidden = !ready;
+  set.hidden = false;
+  const busy = state.portBusy
+    || snapshot.running === true
+    || ['running', 'waiting_user'].includes(snapshot.status)
+    || (Array.isArray(snapshot.jobs) && snapshot.jobs.length > 0)
+    || snapshot.question !== null && snapshot.question !== undefined;
+  release.disabled = busy;
+  release.title = ready ? (busy ? '会话正在运行，先停止后再释放端口' : '释放当前会话的事件接收端口') : '';
+  set.disabled = busy || Boolean(snapshot.subscription);
+  set.title = snapshot.subscription ? '请先停止事件订阅，或释放端口后再设置' : busy ? '会话正在运行，先停止后再修改端口' : '';
+  set.textContent = ready ? '更换端口' : '设置端口';
+}
+
+function portNotice(message, kind = '') {
+  $('port-notice').textContent = message;
+  $('port-notice').className = `notice ${kind}`;
+  $('port-notice').hidden = !message;
+}
+
+function openPortDialog() {
+  if (!state.snapshot || state.portBusy) return;
+  $('port-title').textContent = portStateReady(state.snapshot) ? '更换事件接收端口' : '设置事件接收端口';
+  $('port-input').value = Number.isInteger(state.snapshot.eventPort) ? String(state.snapshot.eventPort) : '';
+  portNotice('');
+  $('port-dialog').showModal();
+  $('port-input').focus();
+  $('port-input').select();
+}
+
+async function saveEventPort(event) {
+  event.preventDefault();
+  const id = state.selectedId;
+  if (!id || state.portBusy) return;
+  const raw = $('port-input').value.trim();
+  const port = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    portNotice('事件端口必须是 1–65535 之间的整数。', 'warning');
+    return;
+  }
+  state.portBusy = true;
+  portNotice('');
+  $('save-port').disabled = true;
+  $('save-port').textContent = '正在保存…';
+  renderPortControls();
+  updateComposer();
+  try {
+    const { session } = await api(`${sessionPath(id)}/event-port`, { method: 'PUT', body: { eventPort: port } });
+    if (id === state.selectedId) applySnapshot(session);
+    $('port-dialog').close();
+    await refreshSessions().catch(() => {});
+    notify(`事件端口已设置为 ${port}，会话可以继续。`);
+  } catch (error) { portNotice(errorMessage(error), 'error'); }
+  finally {
+    state.portBusy = false;
+    $('save-port').disabled = false;
+    $('save-port').textContent = '保存端口';
+    renderPortControls();
+    updateComposer();
+  }
+}
+
+async function releaseEventPort() {
+  const id = state.selectedId;
+  const snapshot = state.snapshot;
+  if (!id || !snapshot || state.portBusy || !portStateReady(snapshot)) return;
+  const port = snapshot.eventPort;
+  if (!window.confirm(`确定释放事件接收端口 ${port}？释放后其他会话可以使用它，本会话继续前必须先重新设置事件端口。`)) return;
+  state.portBusy = true;
+  renderPortControls();
+  updateComposer();
+  try {
+    const { session } = await api(`${sessionPath(id)}/event-port`, { method: 'DELETE' });
+    if (id === state.selectedId) applySnapshot(session);
+    await refreshSessions().catch(() => {});
+    notify(`已释放事件端口 ${port}。要继续这个会话，请先重新设置事件端口。`, 'warning');
+  } catch (error) { notify(`释放端口失败：${errorMessage(error)}`, 'error'); }
+  finally {
+    state.portBusy = false;
+    renderPortControls();
+    updateComposer();
+  }
 }
 
 function renderText(container, text) {
@@ -771,6 +924,7 @@ function renderChat() {
   for (const entry of entries) {
     if ([
       'session_renamed',
+      'session_event_port',
       'run_started',
       'run_finished',
       'assistant_started',
@@ -878,11 +1032,12 @@ function updateScrollPosition() {
 
 function updateComposer() {
   const loaded = Boolean(state.snapshot);
+  const portReady = portStateReady(state.snapshot);
   const configured = modelConfigured();
   const sending = state.sending.has(state.selectedId);
   const running = loaded && (state.snapshot.running || ['running', 'waiting_user'].includes(state.snapshot.status));
-  $('message-input').disabled = !loaded;
-  $('send-message').disabled = !loaded || !configured || sending || !$('message-input').value.trim();
+  $('message-input').disabled = !loaded || !portReady || state.portBusy;
+  $('send-message').disabled = !loaded || !portReady || state.portBusy || !configured || sending || !$('message-input').value.trim();
   $('send-message').textContent = sending ? '发送中…' : running ? '插入发送 ↑' : '发送 ↑';
   $('stop-run').hidden = !loaded || !(
     running
@@ -892,7 +1047,7 @@ function updateComposer() {
   );
   $('stop-run').disabled = state.stopping.has(state.selectedId);
   $('stop-run').textContent = state.stopping.has(state.selectedId) ? '正在停止…' : '■ 停止';
-  $('composer-hint').textContent = !loaded ? '选择或新建会话开始' : !configured ? '请先在设置中配置模型' : running ? '任务进行中，新消息将在当前步骤结束后插入' : 'Enter 发送 · Shift + Enter 换行';
+  $('composer-hint').textContent = !loaded ? '选择或新建会话开始' : !portReady ? '请先设置这个会话的事件接收端口再继续' : !configured ? '请先在设置中配置模型' : running ? '任务进行中，新消息将在当前步骤结束后插入' : 'Enter 发送 · Shift + Enter 换行';
 }
 
 function resizeInput() {
@@ -906,6 +1061,7 @@ async function sendMessage(event) {
   const id = state.selectedId;
   const text = $('message-input').value.trim();
   if (!id || !state.snapshot || !text || state.sending.has(id)) return;
+  if (!portStateReady(state.snapshot)) { notify('这个会话还没有设置事件接收端口，请先设置端口再继续。', 'warning'); openPortDialog(); return; }
   if (!modelConfigured()) { notify(`当前会话模型不可用：${modelProblem(state.snapshot.model)}`, 'warning'); openSettings(); return; }
   const originalValue = $('message-input').value;
   const queued = state.snapshot.running || ['running', 'waiting_user'].includes(state.snapshot.status);
@@ -1441,6 +1597,9 @@ function updateNewSessionButtons() {
   $('new-session-settings').disabled = state.creating;
   $('close-new-session').disabled = state.creating;
   $('new-session-prompt').disabled = state.creating || state.newSessionLoading || !state.newSessionLoaded;
+  for (const id of ['new-session-mc-port', 'new-session-event-port']) {
+    $(id).disabled = state.creating;
+  }
   for (const input of $('new-session-models').querySelectorAll('input')) {
     const model = state.settings?.models.find((item) => item.id === input.value);
     input.disabled = state.creating || !model?.ready;
@@ -1481,6 +1640,8 @@ function renderNewSessionModels() {
 
 async function openNewSession() {
   if (state.creating || state.newSessionLoading) return;
+  $('new-session-mc-port').value = '';
+  $('new-session-event-port').value = '';
   if (!$('new-session-dialog').open) $('new-session-dialog').showModal();
   const version = ++state.newSessionVersion;
   state.newSessionLoading = true;
@@ -1490,8 +1651,14 @@ async function openNewSession() {
   newSessionNotice('');
   updateNewSessionButtons();
   try {
+    await refreshStatus();
     const { settings } = await api('/api/settings');
     if (version !== state.newSessionVersion) return;
+    const defaults = state.status?.defaultPorts;
+    if (defaults) {
+      if (!$('new-session-mc-port').value) $('new-session-mc-port').value = String(defaults.mcPort);
+      if (!$('new-session-event-port').value) $('new-session-event-port').value = String(defaults.eventPort);
+    }
     populateSettings(settings);
     state.newSessionLoading = false;
     state.newSessionLoaded = true;
@@ -1584,6 +1751,11 @@ function attachEvents() {
   $('setting-clear-key').addEventListener('change', () => { $('setting-api-key').disabled = $('setting-clear-key').checked; });
   $('close-rename').addEventListener('click', () => $('rename-dialog').close());
   $('rename-form').addEventListener('submit', renameSession);
+  $('release-port').addEventListener('click', releaseEventPort);
+  $('set-port').addEventListener('click', openPortDialog);
+  $('close-port').addEventListener('click', () => $('port-dialog').close());
+  $('cancel-port').addEventListener('click', () => $('port-dialog').close());
+  $('port-form').addEventListener('submit', saveEventPort);
   $('message-form').addEventListener('submit', sendMessage);
   $('message-input').addEventListener('input', () => {
     if (state.selectedId) state.drafts.set(state.selectedId, $('message-input').value);

@@ -191,6 +191,7 @@ export async function streamChat({
         messages,
         tools: toOpenAiTools(tools),
         stream: true,
+        stream_options: { include_usage: true },
         ...(reasoningEffort === undefined ? {} : { reasoning_effort: reasoningEffort }),
       }),
       signal,

@@ -226,13 +226,13 @@ test('mc_status 汇总接口和世界状态，mc_world 空响应有占位文案'
     const tool = runtime(mc.url);
     const { session } = sessionStub();
     const status = await call(tool, 'mc_status', {}, session);
-    assert.match(status.content[0].text, /可连接/);
-    assert.match(status.content[0].text, /世界：已进入世界/);
-    assert.match(status.content[0].text, /\/ka Kill Aura：不可用/);
-    assert.match(status.content[0].text, /\/ctl 控制：可用/);
-    assert.match(status.content[0].text, /接口索引：/);
+    assert.match(status.content[0].text, /reachable/);
+    assert.match(status.content[0].text, /World: In world/);
+    assert.match(status.content[0].text, /\/ka Kill Aura: unavailable/);
+    assert.match(status.content[0].text, /\/ctl controls: available/);
+    assert.match(status.content[0].text, /Interface index:/);
     const world = await call(tool, 'mc_world', {}, session);
-    assert.equal(world.content[0].text, '(没有读到世界状态)');
+    assert.equal(world.content[0].text, '(No world status received)');
   } finally {
     await mc.close();
   }
@@ -246,7 +246,7 @@ test('mc_status 把 /aif/info 的 409 识别为未进入世界', async () => {
     const tool = runtime(mc.url);
     const { session } = sessionStub();
     const status = await call(tool, 'mc_status', {}, session);
-    assert.match(status.content[0].text, /世界：未进入世界/);
+    assert.match(status.content[0].text, /World: Not in world/);
   } finally {
     await mc.close();
   }
@@ -294,29 +294,32 @@ test('便利工具拒绝非法值和多余参数，不发出请求', async () =>
     const tool = runtime(mc.url);
     const { session } = sessionStub();
     const cases = [
-      ['mc_help', { prefix: 'nope' }, /prefix 必须是/],
-      ['mc_help', {}, /prefix 必须是/],
-      ['mc_player', { extra: 1 }, /不接受参数/],
-      ['mc_craft', {}, /item 不能为空/],
-      ['mc_craft', { item: 'stone', amount: 0 }, /amount 必须是/],
-      ['mc_craft', { item: 'stone', extra: 1 }, /不接受参数/],
-      ['mc_hotbar', { item: 'torch', slot: 10 }, /slot 必须是/],
-      ['mc_furnace', { action: 'put', slot: 'product', item: 'coal' }, /slot 只能是/],
-      ['mc_furnace', { action: 'put', slot: 'raw' }, /item 不能为空/],
-      ['mc_furnace', { action: 'get', slot: 'raw', item: 'coal' }, /不接受 item/],
-      ['mc_look', { axis: 'roll', angle: '0' }, /axis 必须是/],
-      ['mc_look', { axis: 'yaw', angle: '~ -1' }, /angle 不能包含空白/],
-      ['mc_interact', { action: 'walk' }, /action 必须是/],
-      ['mc_interact', { action: 'list', radius: 21 }, /radius 必须是/],
-      ['mc_interact', { action: 'list', index: 1 }, /action=list 不接受 index/],
-      ['mc_interact', { action: 'use' }, /index 不能为空/],
-      ['mc_interact', { action: 'block', x: 1, y: 2 }, /z 不能为空/],
-      ['mc_interact', { action: 'entity', id: 0 }, /id 必须是/],
-      ['mc_baritone', { command: '  ' }, /command 不能为空/],
-      ['mc_killaura', { action: 'config' }, /至少要给一个/],
-      ['mc_killaura', { action: 'config', config: { bad: 1 } }, /不接受字段/],
-      ['mc_killaura', { action: 'config', config: { range: '3' } }, /必须是数字/],
-      ['mc_killaura', { action: 'state', config: { range: 3 } }, /config 只能/],
+      ['mc_help', { prefix: 'nope' }, /prefix must be/],
+      ['mc_help', {}, /prefix must be/],
+      ['mc_player', { extra: 1 }, /Unsupported parameters/],
+      ['mc_craft', {}, /item must not be empty/],
+      ['mc_craft', { item: 'stone', amount: 0 }, /amount must be/],
+      ['mc_craft', { item: 'stone', extra: 1 }, /Unsupported parameters/],
+      ['mc_hotbar', { item: 'torch', slot: 10 }, /slot must be/],
+      ['mc_furnace', { action: 'put', slot: 'product', item: 'coal' }, /slot must be/],
+      ['mc_furnace', { action: 'put', slot: 'raw' }, /item must not be empty/],
+      ['mc_furnace', { action: 'get', slot: 'raw', item: 'coal' }, /does not accept item/],
+      ['mc_look', { axis: 'roll', angle: '0' }, /axis must be/],
+      ['mc_look', { axis: 'yaw', angle: '~ -1' }, /angle must not contain whitespace/],
+      ['mc_interact', { action: 'walk' }, /action must be/],
+      ['mc_interact', { action: 'list', radius: 21 }, /radius must be/],
+      ['mc_interact', { action: 'list', index: 1 }, /action=list does not accept index/],
+      ['mc_interact', { action: 'use' }, /index must not be empty/],
+      ['mc_interact', { action: 'block', x: 1, y: 2 }, /z must not be empty/],
+      ['mc_interact', { action: 'entity', id: 0 }, /id must be/],
+      ['mc_baritone', { command: '  ' }, /command must not be empty/],
+      ['mc_killaura', { action: 'config' }, /requires at least one/],
+      ['mc_killaura', { action: 'config', config: { bad: 1 } }, /does not accept field/],
+      ['mc_killaura', { action: 'config', config: { range: '3' } }, /must be a number/],
+      ['mc_killaura', { action: 'config', config: { targetPlayers: 'yes' } }, /config.targetPlayers must be a boolean/],
+      ['mc_killaura', { action: 'config', config: { denyTargets: [1] } }, /config.denyTargets must be an array of strings/],
+      ['mc_killaura', { action: 'config', config: { rotation: 'invalid' } }, /config.rotation must be one of/],
+      ['mc_killaura', { action: 'state', config: { range: 3 } }, /config can only/],
     ];
     for (const [name, args, pattern] of cases) {
       await assert.rejects(call(tool, name, args, session), pattern, name);
@@ -334,22 +337,22 @@ test('mc_control、mc_eat、mc_mine 异步提交并返回后台结果', async ()
     const { session, jobs } = sessionStub();
 
     const control = await call(tool, 'mc_control', { command: 'W 500' }, session);
-    assert.match(control.content[0].text, /已提交 mc_control/);
+    assert.match(control.content[0].text, /Submitted mc_control/);
     assert.equal(control.meta.async, true);
     const controlJob = jobs.get(control.meta.jobId);
     const controlResult = await controlJob.promise;
     assert.equal(mc.requests.at(-1).body, 'W 500');
     assert.equal(mc.requests.at(-1).url, '/ctl/');
-    assert.match(controlResult.content[0].text, /已接受 1 个动作：W 500/);
+    assert.match(controlResult.content[0].text, /Accepted 1 actions: W 500/);
 
     const eat = await call(tool, 'mc_eat', { amount: 3 }, session);
-    assert.match(eat.content[0].text, /已提交 mc_eat/);
+    assert.match(eat.content[0].text, /Submitted mc_eat/);
     const eatResult = await jobs.get(eat.meta.jobId).promise;
     assert.equal(mc.requests.at(-1).body, 'eat 3');
     assert.equal(eatResult.content[0].text, '吃完了');
 
     const mine = await call(tool, 'mc_mine', {}, session);
-    assert.match(mine.content[0].text, /已提交 mc_mine/);
+    assert.match(mine.content[0].text, /Submitted mc_mine/);
     const mineResult = await jobs.get(mine.meta.jobId).promise;
     assert.equal(mc.requests.at(-1).body, 'mine');
     assert.equal(mineResult.content[0].text, '挖完了');
@@ -363,9 +366,9 @@ test('异步便利工具先校验参数，失败时不创建任务', async () =>
   try {
     const tool = runtime(mc.url);
     const { session, jobs } = sessionStub();
-    await assert.rejects(call(tool, 'mc_control', { command: '  ' }, session), /command 不能为空/);
-    await assert.rejects(call(tool, 'mc_eat', { amount: 0 }, session), /amount 必须是/);
-    await assert.rejects(call(tool, 'mc_mine', { extra: 1 }, session), /不接受参数/);
+    await assert.rejects(call(tool, 'mc_control', { command: '  ' }, session), /command must not be empty/);
+    await assert.rejects(call(tool, 'mc_eat', { amount: 0 }, session), /amount must be/);
+    await assert.rejects(call(tool, 'mc_mine', { extra: 1 }, session), /Unsupported parameters/);
     assert.equal(jobs.size, 0);
     assert.equal(mc.requests.length, 0);
   } finally {
@@ -412,6 +415,7 @@ test('mc_screenshot 保存 PNG 并返回尺寸和图片块', async () => {
     assert.equal(saveCalls[0].mimeType, 'image/png');
     assert.deepEqual(saveCalls[0].data, PNG);
     assert.equal(result.content[0].type, 'text');
+    assert.match(result.content[0].text, /Current frame captured/);
     assert.match(result.content[0].text, /2×3/);
     assert.deepEqual(result.content[1], {
       type: 'image',
@@ -487,11 +491,11 @@ test('mc_stop_lua 对其他异步任务 id 给出明确拒绝', async () => {
     });
     await assert.rejects(
       call(tool, 'mc_stop_lua', { id: 'control1' }, session),
-      /任务 control1 是 mc_control.*不能用 mc_stop_lua 停止/,
+      /Job control1 is mc_control.*cannot be stopped with mc_stop_lua/,
     );
     await assert.rejects(
       call(tool, 'mc_stop_lua', { id: 'missing1' }, session),
-      /没有运行中的 mc_run_lua/,
+      /There is no running mc_run_lua job/,
     );
     assert.equal(controller.signal.aborted, false);
   } finally {

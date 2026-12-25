@@ -52,7 +52,7 @@ function makeSession({ root, llmCall, tools, supportsImages = false }) {
   const eventHub = fakeEventHub();
   const log = SessionLog.create(root, {
     systemPrompt: 'SYSTEM',
-    tools: buildToolDefinitions(),
+    tools: buildToolDefinitions(), eventPort: 3422,
     imagePolicy: supportsImages,
     modelId: 'default',
   });
@@ -68,6 +68,29 @@ async function waitFor(predicate, timeoutMs = 2_000) {
   }
   throw new Error('等待条件超时');
 }
+
+test('wait completion and question cancellation use English model-facing text', async () => {
+  const root = tempRoot();
+  try {
+    const { session, log } = makeSession({
+      root,
+      llmCall: async () => ({ content: '完成', reasoning: '', toolCalls: [] }),
+      tools: { execute: async () => ({ content: [] }) },
+    });
+    const job = session.startWaitJob(1);
+    assert.throws(() => session.startWaitJob(1), /already has a pending wait timer/);
+    await job.promise;
+    await session.activePromise;
+    const notice = log.entries.find((entry) => entry.source?.kind === 'job');
+    assert.equal(notice.content[0].text,
+      `Background tool wait (${job.id}) completed:\n\nWait time elapsed (1ms).`);
+    const answer = session.askUser('question', [], new AbortController().signal);
+    session.cancelQuestion('question');
+    await assert.rejects(answer, { name: 'QuestionCanceledError', message: 'The user canceled the question.' });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('Agent 按顺序调用工具并把模型步骤、工具参数和结果写进会话', async () => {
   const root = tempRoot();
@@ -115,6 +138,56 @@ test('Agent 按顺序调用工具并把模型步骤、工具参数和结果写�
     assert.equal(seen.length, 2);
     assert.equal(seen[0].at(0).role, 'system');
     assert.equal(seen[1].at(-1).role, 'tool');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('会话保存模型返回的 token 用量，并以最近一次输入 token 数作为当前上下文用量', async () => {
+  const root = tempRoot();
+  try {
+    let call = 0;
+    const llmCall = async ({ onText }) => {
+      call += 1;
+      const answer = `回复 ${call}`;
+      onText(answer);
+      return {
+        content: answer,
+        reasoning: '',
+        toolCalls: [],
+        usage: call === 1
+          ? { prompt_tokens: 1234, completion_tokens: 56, total_tokens: 1290 }
+          : { input_tokens: 2400, output_tokens: 30 },
+      };
+    };
+    const { session, log } = makeSession({ root, llmCall });
+    assert.equal(session.snapshot().contextTokens, null);
+
+    session.sendUserMessage('第一轮');
+    await session.activePromise;
+    assert.equal(session.snapshot().contextTokens, 1234);
+    assert.deepEqual(
+      log.entries.find((entry) => entry.type === 'assistant_message').usage,
+      { promptTokens: 1234, completionTokens: 56, totalTokens: 1290 },
+    );
+
+    // 流式会话的助手消息也会带用量；没有 usage 的旧助手消息不会让数值归零。
+    log.append({
+      type: 'assistant_message',
+      id: 'legacy-no-usage',
+      content: [{ type: 'text', text: '旧记录' }],
+      tool_calls: [],
+    });
+    assert.equal(session.snapshot().contextTokens, 1234);
+
+    session.sendUserMessage('第二轮');
+    await session.activePromise;
+    assert.equal(session.snapshot().contextTokens, 2400);
+    assert.equal(log.summary().contextTokens, 2400);
+    const reloaded = SessionLog.load(log.dir);
+    assert.equal(reloaded.summary().contextTokens, 2400);
+    const latest = reloaded.entries.filter((entry) => entry.type === 'assistant_message').at(-1);
+    assert.deepEqual(latest.usage, { promptTokens: 2400, completionTokens: 30, totalTokens: 2430 });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -182,7 +255,7 @@ test('后台任务完成会作为上下文消息唤醒一个新的 Agent 运行'
       }
       const last = messages.at(-1);
       assert.equal(last.role, 'user');
-      assert.match(last.content, /后台工具 mc_request/);
+      assert.match(last.content, /Background tool mc_request/);
       onText('后台完成');
       return { content: '后台完成', reasoning: '', toolCalls: [] };
     };
@@ -219,7 +292,7 @@ test('未配置模型时拒绝发送，不把无法处理的用户消息写进�
     const settings = new Settings(join(root, 'settings.json'));
     const log = SessionLog.create(root, {
       systemPrompt: 'SYSTEM',
-      tools: buildToolDefinitions(),
+      tools: buildToolDefinitions(), eventPort: 3422,
       imagePolicy: false,
     });
     const session = new AgentSession({
@@ -285,7 +358,7 @@ test('停止会中止模型流、记录停止并保持会话可继续', async ()
     assert.equal(session.active, false);
     assert.equal(log.entries.some((entry) => entry.type === 'assistant_message'), false);
     assert.equal(log.entries.filter((entry) => entry.type === 'run_finished').at(-1).status, 'stopped');
-    assert.match(log.entries.at(-1).content[0].text, /用户停止了会话当前活动/);
+    assert.match(log.entries.at(-1).content[0].text, /The user stopped the current session activity/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -298,7 +371,7 @@ test('旧会话没有 modelId 时回退到 default 模型，会话快照显示�
     const seen = [];
     const log = SessionLog.create(root, {
       systemPrompt: 'SYSTEM',
-      tools: buildToolDefinitions(),
+      tools: buildToolDefinitions(), eventPort: 3422,
       imagePolicy: false,
     });
     const session = new AgentSession({
@@ -328,7 +401,7 @@ test('助手给出最终回答后又有异步消息到达时，下一轮请求�
     const settings = settingsAt(root);
     const log = SessionLog.create(root, {
       systemPrompt: 'SYSTEM',
-      tools: buildToolDefinitions(),
+      tools: buildToolDefinitions(), eventPort: 3422,
       imagePolicy: false,
       modelId: 'default',
     });
@@ -484,7 +557,7 @@ test('停止时丢弃尚未提交的待处理输入，并记录取消的助手�
     const finished = entries.find((entry) => entry.type === 'assistant_finished');
     assert.equal(finished.status, 'aborted');
     assert.equal(entries.some((entry) => entry.type === 'run_finished' && entry.status === 'stopped'), true);
-    assert.match(entries.at(-1).content[0].text, /用户停止了会话当前活动/);
+    assert.match(entries.at(-1).content[0].text, /The user stopped the current session activity/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

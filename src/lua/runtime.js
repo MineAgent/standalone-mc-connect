@@ -1506,7 +1506,7 @@ export class SessionLua {
   async ensureRuntime(signal) {
     if (this.disposed) throw new Error('mineagent-mc: the session Lua runtime is disposed');
     if (this.runtime !== undefined && !this.runtime.exited) return this.runtime;
-    if (signal?.aborted === true) throw new Error('Lua 脚本执行已取消');
+    if (signal?.aborted === true) throw new Error('Lua script execution was cancelled');
     if (this.starting !== undefined) return this.starting;
     const runtime = new LuaRuntime({ command: this.command, logger: this.logger, mode: 'session' });
     runtime.onExit = (info) => this.handleRuntimeExit(runtime, info);
@@ -1606,7 +1606,7 @@ export class SessionLua {
           ok: false,
           hasResult: false,
           value: undefined,
-          error: 'Lua 脚本执行已取消',
+          error: 'Lua script execution was cancelled',
           stderr: '',
           durationMs: 0,
           timedOut: false,
@@ -1622,7 +1622,7 @@ export class SessionLua {
             ok: false,
             hasResult: false,
             value: undefined,
-            error: 'Lua 脚本执行已取消',
+            error: 'Lua script execution was cancelled',
             stderr: '',
             durationMs: Date.now() - startedAt,
             timedOut: false,
@@ -1650,7 +1650,7 @@ export class SessionLua {
           ok: false,
           hasResult: false,
           value: undefined,
-          error: 'Lua 脚本执行已取消',
+          error: 'Lua script execution was cancelled',
           stderr: runtime.stderr.trim(),
           durationMs: Date.now() - startedAt,
           timedOut: false,
@@ -1669,14 +1669,14 @@ export class SessionLua {
         if (signal !== undefined) {
           abortListener = () => {
             aborted = true;
-            reject(new Error('Lua 脚本执行已取消'));
+            reject(new Error('Lua script execution was cancelled'));
           };
           signal.addEventListener('abort', abortListener, { once: true });
         }
         if (timeoutMs > 0) {
           timeoutTimer = setTimeout(() => {
             timedOut = true;
-            reject(new Error(`Lua 脚本运行超过 ${timeoutMs} ms，已被终止`));
+            reject(new Error(`Lua script exceeded ${timeoutMs} ms and was terminated`));
           }, timeoutMs);
           timeoutTimer.unref?.();
         }

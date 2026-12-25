@@ -3,7 +3,7 @@
 
 import { resolveConfig } from './config.js';
 import { Settings } from './settings.js';
-import { McClients } from './mc/http.js';
+import { McClients, mcPortFromBaseUrl } from './mc/http.js';
 import { EventHub } from './events/hub.js';
 import { ToolRuntime } from './tools/runtime.js';
 import { SessionManager } from './agent/manager.js';
@@ -27,6 +27,8 @@ export class Application {
     this.logger = options.logger ?? createConsoleLogger();
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.port = this.config.port;
+    this.defaultMcPort = mcPortFromBaseUrl(this.config.mcBaseUrl);
+    this.defaultEventPort = this.config.eventPort;
     this.settings = new Settings(this.config.settingsPath);
     this.clients = new McClients(this.config.mcBaseUrl);
     this.eventHub = new EventHub({
@@ -52,6 +54,9 @@ export class Application {
       settings: this.settings,
       tools: this.tools,
       eventHub: this.eventHub,
+      mcBaseUrl: this.config.mcBaseUrl,
+      defaultMcPort: this.defaultMcPort,
+      defaultEventPort: this.defaultEventPort,
       logger: this.logger,
       llmCall: options.llmCall,
     });
@@ -85,7 +90,7 @@ export class Application {
         const address = this.server.address();
         if (address !== null && typeof address === 'object') this.port = address.port;
         this.logger?.info?.(`网页与 API 已启动：http://${this.config.host}:${this.port}`);
-        this.logger?.info?.(`Minecraft HTTP：${this.config.mcBaseUrl}；事件接收端口：${this.config.eventHost}:${this.config.eventPort}`);
+        this.logger?.info?.(`Minecraft HTTP 默认端口：${this.defaultMcPort}；事件接收默认端口：${this.config.eventHost}:${this.defaultEventPort}（可在新建会话时指定）`);
         if (this.sessions.errors.length > 0) {
           this.logger?.warn?.(`有 ${this.sessions.errors.length} 个会话文件无法加载，文件仍保留在原处。`);
         }
@@ -124,6 +129,10 @@ export class Application {
       modelConfigured: this.settings.hasReadyModel(),
       sessions: this.sessions.sessions.size,
       eventListener: this.eventHub.listenerStatus(),
+      defaultPorts: {
+        mcPort: this.defaultMcPort,
+        eventPort: this.defaultEventPort,
+      },
       mc,
       dataDir: this.config.dataDir,
     };

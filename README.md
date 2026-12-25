@@ -35,8 +35,8 @@ npm start
 | 变量 | 默认值 | 作用 |
 |---|---|---|
 | `MINEAGENT_MC_PORT` | `3423` | 网页/API 端口（只覆盖端口，监听地址固定回环） |
-| `MINEAGENT_MC_URL` | `http://127.0.0.1:3420` | Minecraft HTTP 根地址 |
-| `MINEAGENT_MC_EVENT_PORT` | `3422` | 接收 MC Event Reporter 事件的端口 |
+| `MINEAGENT_MC_URL` | `http://127.0.0.1:3420` | Minecraft HTTP 默认根地址；其端口作为新会话的默认 MC HTTP 端口 |
+| `MINEAGENT_MC_EVENT_PORT` | `3422` | 新会话的默认事件接收端口 |
 | `MINEAGENT_MC_EVENT_HOST` | `127.0.0.1` | 接收事件地址 |
 | `MINEAGENT_MC_DATA_DIR` | `~/.local/share/mineagent-mc-agent` | 会话、图片和设置目录 |
 | `MINEAGENT_MC_LUA` | `lua` | Lua 命令 |
@@ -44,20 +44,23 @@ npm start
 
 只安装了部分 Minecraft 模组时，对应接口会返回模组的原始错误；程序不会因为 Minecraft 未运行或某个模组缺失而崩溃。
 
+`MINEAGENT_MC_URL` 的主机和协议仍是全局 Minecraft HTTP 地址来源，端口可在新建会话时单独指定（省略则使用地址中的端口）。每个会话的事件接收端口可以在新建时指定（省略则使用 `MINEAGENT_MC_EVENT_PORT`）。MC HTTP 端口允许多个会话共用；事件接收端口同一时间只能属于一个会话。
+
 ## 会话文件就是日志
 
 数据目录下每个会话一个目录，核心是一个**只能追加**的 `session.jsonl`。程序不再生成另一套持久日志。
 
-- 第一行是会话头：格式版本、会话 id、创建时间、标题、**完整系统 prompt**、模型可见工具定义快照、所选模型 id、图片输入策略。
+- 第一行是会话头：格式版本、会话 id、创建时间、标题、**完整系统 prompt**、模型可见工具定义快照、所选模型 id、图片输入策略、创建时的 `mcPort` 与 `eventPort`。
 - 后续每一行是一条带 `seq` 和 ISO 时间（`at`）的记录：
   - 用户消息；
   - 由游戏事件、异步任务完成、定时器、Lua 输出或运行状态产生的上下文；
-  - 助手消息及生成它的模型；
+  - 助手消息及生成它的模型、提供方返回的 token 用量（兼容 prompt/completion 与 input/output 字段）；
   - 助手提出的工具调用（包含完整参数）；
   - 工具结果（成功/错误/取消/结果未知，完整文本或错误、图片资源引用）；
-  - 重命名、运行开始/结束、错误和中断说明；Lua 的 `print`/`log` 记录。
+  - 重命名、事件端口变更（`session_event_port`）、运行开始/结束、错误和中断说明；Lua 的 `print`/`log` 记录。
 - 图片的二进制放在同一会话目录的 `assets/` 下；JSONL 只保存不可变引用和宽高。会话目录整体才是完整日志。
-- 只追加，不重写、不裁剪、不删除会话。页面提供按时间查看和原始 JSONL 下载/查看。
+- 只追加，不重写、不裁剪、不删除会话。设置或释放事件端口同样只追加 `session_event_port` 记录，不修改会话头或旧记录。页面提供按时间查看和原始 JSONL 下载/查看。
+- 旧版本会话没有 `mcPort`/`eventPort` 字段：加载时 `mcPort` 回退到默认 MC 端口，`eventPort` 视为未设置，必须先设置事件端口才能继续发送消息、运行工具或订阅事件；设置后同样以追加记录保存。若加载时发现两个会话记录了同一事件端口，后加载的冲突会话视为未设置端口并记录警告。
 - 有副作用的工具会先把调用参数写进日志，再执行。日志写盘失败时不会继续发起新的游戏动作。
 - 如果进程在工具调用没有结果时退出，下一次加载会追加一条“结果未知/被中断”的工具结果；未结束的运行也会补上中断标记。不会静默丢失上下文。
 
@@ -82,6 +85,9 @@ API Key 不在会话文件里；所有模型配置和它们的 Key 单独保存�
 - 工具定义仍由程序根据会话创建时的工具列表另外提供，不受预设内容影响。
 - 创建会话时，实际使用的完整系统 prompt 会写入会话头。之后修改或删除预设只影响新会话，不会改动已有会话，也不阻止删除预设。
 - 会话中不提供切换系统 prompt 的入口；要使用另一个预设或默认规则，请新建会话。
+- 每个会话创建时固定自己的 MC HTTP 端口和事件接收端口：`mcPort` 用于该会话的工具请求、Lua 请求和事件类型目录；`eventPort` 是该会话接收 MC Event Reporter 事件的端口。`mcPort` 可共享，`eventPort` 必须全局唯一。端口必须是 1–65535 的整数。
+- 页面输入框下方显示当前会话的上下文用量，以 K 为单位（例如 `上下文 12.3K`），不显示最大容量；数值取最近一次模型响应中提供方报告的输入 token 数（`prompt_tokens` / `input_tokens`）。旧会话或提供方未返回 usage 时不显示。流式请求会附带 `stream_options: { "include_usage": true }` 以获取最终用量。
+- 事件端口可以在会话空闲时更换或释放；会话正在运行（包括后台任务或待回答提问）时拒绝修改或释放。释放后端口立即可被其他会话使用，但原会话在重新设置端口前不能继续发消息、启动任务或订阅事件。
 
 ## 系统 prompt 与上下文
 
@@ -149,19 +155,20 @@ DSH 的 3 个 `knowledge_*` 属于「MC 模式(知识库)」，不在本后端�
 
 ## 网页与 API
 
-浏览器页面是用户主界面：会话列表（新建时必须选择模型、可选预设 prompt、选择、重命名，没有删除）、聊天和工具调用卡片、流式输出、图片、待回答提问、停止按钮、多模型与预设 prompt 管理、事件监听总开关、当前会话日志。页面所有数据和动作都走 `/api`。
+浏览器页面是用户主界面：会话列表（新建时必须选择模型、可选预设 prompt 和端口、选择、重命名，没有删除）、聊天和工具调用卡片、流式输出、图片、待回答提问、停止按钮、多模型与预设 prompt 管理、事件监听总开关、当前会话日志。页面所有数据和动作都走 `/api`。新建会话对话框会预填默认 MC HTTP 端口和事件接收端口；会话顶部显示当前端口，可设置/更换或释放事件端口（运行中按钮禁用），未设置事件端口时会提示并禁用输入框与发送。
 
 主要接口：
 
 - `GET /api/settings`、`PUT /api/settings`（事件投递开关）
 - `POST /api/models`、`PATCH /api/models/:id`、`DELETE /api/models/:id`、`POST /api/models/:id/test`
 - `POST /api/prompts`、`PATCH /api/prompts/:id`、`DELETE /api/prompts/:id`
-- `GET /api/sessions`、`POST /api/sessions`（必须带 `modelId`，可选 `promptId`）、`GET /api/sessions/:id`、`PATCH /api/sessions/:id`
+- `GET /api/sessions`、`POST /api/sessions`（必须带 `modelId`，可选 `promptId`、`mcPort`、`eventPort`）、`GET /api/sessions/:id`、`PATCH /api/sessions/:id`
+- `PUT /api/sessions/:id/event-port`（`{ "eventPort": 3422 }` 设置或更换事件端口，端口被占用返回 `409`）、`DELETE /api/sessions/:id/event-port`（释放事件端口；会话运行中返回 `409`）
 - `POST /api/sessions/:id/messages`、`POST /api/sessions/:id/stop`
 - `GET /api/sessions/:id/events`（SSE）
 - `POST /api/sessions/:id/questions/:callId/answer`、`.../cancel`
 - `GET /api/sessions/:id/log`（原始 JSONL）、`GET /api/sessions/:id/assets/:assetId`
-- `GET /api/status`
+- `GET /api/status`（包含 `defaultPorts`，供页面预填新建会话端口）
 
 没有删除会话的路由，没有 `/api/tools` 之类让外部程序直接调用 MC 工具的路由。`GET /api/settings` 会返回预设 prompt、内置 `defaultPrompt` 的名称和内容，但模型接口只返回 `hasApiKey`/`ready`，不回传 API Key；保存后测试连接调用的是该模型已保存的配置。所有响应都不带 CORS；请求必须来自 `127.0.0.1:<端口>`，其他网页 Origin 的变更请求会被拒绝。这不是多用户服务，只信任本机使用者和本机进程。
 
@@ -170,7 +177,8 @@ SSE 先发送 `{type:"snapshot", session}`，再发送消息、助手增量、�
 ## 停止与重启
 
 - 页面上的**停止**结束当前会话的活动：中止模型请求和工具、取消定时器/后台任务、结束该会话的事件订阅、取消待回答提问。不删除会话。游戏侧已经发生的动作不能撤销。
-- 事件监听端口只在有订阅时打开。关闭全局开关会结束现有订阅并拒绝新订阅；重新打开后需让 Agent 重新订阅。
+- 事件监听端口按会话各自的事件端口分别监听，只在对应端口有订阅时打开；订阅结束或释放端口后，没有订阅的监听器会关闭。关闭全局开关会结束现有订阅并拒绝新订阅；重新打开后需让 Agent 重新订阅。
+- 释放事件端口会先结束该会话的事件订阅，使端口立即空出；重新设置端口不会自动恢复旧订阅。
 - 服务重启后不会自动续跑。模型请求、工具任务、定时器、事件订阅和待回答提问都不会恢复；会话日志会留下中断记录，用户可继续对话。重启不会产生额外模型请求。
 - 运行中的模型流如果不完整，只会在页面临时显示，不会作为一条完整的助手消息写入日志。
 
@@ -183,7 +191,7 @@ SSE 先发送 `{type:"snapshot", session}`，再发送消息、助手增量、�
 - 一个会话创建后不切换模型；要换模型请新建会话。
 - 不提供 DSH 的计划模式或 `exit_plan_mode`，也不提供「MC 模式(知识库)」的本地知识库工具。
 - 不提供操作系统级常驻服务、TLS 或多用户认证。只应在本机回环地址使用。
-- 如果另一个进程（例如 DSH 的 MC 插件）占用事件端口 3422，订阅工具会报具体端口错误；一次只让一个程序处理事件。
+- 如果另一个进程（例如 DSH 的 MC 插件）占用某个事件端口，该端口的订阅会报具体端口错误；同一事件端口一次只应由一个会话/程序处理。
 
 ## 测试
 
@@ -191,7 +199,7 @@ SSE 先发送 `{type:"snapshot", session}`，再发送消息、助手增量、�
 npm test
 ```
 
-自动测试覆盖会话 JSONL、上下文与缓存前缀、27 个工具的定义和快照、`mc_*` 便利工具的请求/校验/异步任务/截图/错误与取消、Lua、事件订阅、SSE、API、设置不回传 Key、无删除接口和 Host/Origin 校验。
+自动测试覆盖会话 JSONL、上下文与缓存前缀、27 个工具的定义和快照、`mc_*` 便利工具的请求/校验/异步任务/截图/错误与取消、Lua、事件订阅、会话端口独占/释放/重设/持久化/旧会话迁移、按端口路由、SSE、API、设置不回传 Key、无删除接口和 Host/Origin 校验。
 
 真实 Minecraft 验收需要在本地运行可用的 Minecraft 测试实例/脚本，并避免打断正在游玩的客户端。验收过的路径包括：真实 `/aif/info` 读取、真实截图作为图片进入会话和模型上下文、真实 Lua 多步请求。真实 LLM 需要用户提供可用的 API Key。
 

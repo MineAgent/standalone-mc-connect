@@ -16,6 +16,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { contextTokensFromEntries } from '../llm/usage.js';
 
 const FORMAT_VERSION = 1;
 const HEADER_TYPE = 'session';
@@ -89,10 +90,15 @@ export class SessionLog extends EventEmitter {
     this.nextSeq = entries.reduce((max, entry) => Math.max(max, Number(entry.seq) || 0), 0) + 1;
     this.title = typeof header.title === 'string' ? header.title : '';
     this.titleAuto = header.titleAuto === true;
+    this.mcPort = Number.isInteger(header.mcPort) ? header.mcPort : null;
+    this.eventPort = Number.isInteger(header.eventPort) ? header.eventPort : null;
     for (const entry of entries) {
       if (entry.type === 'session_renamed' && typeof entry.title === 'string') {
         this.title = entry.title;
         this.titleAuto = entry.auto === true;
+      }
+      if (entry.type === 'session_event_port') {
+        this.eventPort = Number.isInteger(entry.eventPort) ? entry.eventPort : null;
       }
     }
     this.repaired = repaired;
@@ -122,6 +128,8 @@ export class SessionLog extends EventEmitter {
     tools,
     imagePolicy,
     modelId,
+    mcPort,
+    eventPort,
     createdAt,
   } = {}) {
     if (typeof systemPrompt !== 'string' || systemPrompt.length === 0) {
@@ -142,6 +150,8 @@ export class SessionLog extends EventEmitter {
       tools: structuredClone(tools),
       imagePolicy: imagePolicy === true,
       ...(typeof modelId === 'string' && modelId.length > 0 ? { modelId } : {}),
+      ...(Number.isInteger(mcPort) ? { mcPort } : {}),
+      ...(Number.isInteger(eventPort) ? { eventPort } : {}),
     };
     const file = join(dir, 'session.jsonl');
     writeFileSync(file, jsonLine(header), { mode: 0o600 });
@@ -261,7 +271,7 @@ export class SessionLog extends EventEmitter {
           status: 'unknown',
           content: [{
             type: 'text',
-            text: '服务在工具返回前中断；不知道这个动作是否已经执行，不能假定它没有发生，也不能自动重试有副作用的动作。',
+            text: 'The service was interrupted before the tool returned. It is unknown whether this action was executed. Do not assume it did not happen, and do not automatically retry actions with side effects.',
           }],
           meta: { recovered: true },
         });
@@ -325,15 +335,15 @@ export class SessionLog extends EventEmitter {
     }
     if (jobs.size === 0 && subscription === undefined) return 0;
     const lost = [];
-    if (subscription !== undefined) lost.push(`事件订阅 ${subscription}`);
-    for (const [id, tool] of jobs) lost.push(`${tool} 后台任务 ${id}`);
+    if (subscription !== undefined) lost.push(`event subscription ${subscription}`);
+    for (const [id, tool] of jobs) lost.push(`${tool} background job ${id}`);
     this.append({
       type: 'context_message',
       id: randomUUID(),
       source: { kind: 'runtime', event: 'restarted' },
       content: [{
         type: 'text',
-        text: `服务重启前仍有未结束的活动：${lost.join('、')}。它们都不会恢复，也不会再产生结果；需要时请重新订阅事件或重新发起工具调用。`,
+        text: `Some activities were still unfinished before the service restarted: ${lost.join(', ')}. They will not be restored or produce further results. Subscribe to events again or make new tool calls as needed.`,
       }],
     });
     return 1;
@@ -367,6 +377,9 @@ export class SessionLog extends EventEmitter {
     if (entry.type === 'session_renamed') {
       this.title = typeof entry.title === 'string' ? entry.title : this.title;
       this.titleAuto = entry.auto === true;
+    }
+    if (entry.type === 'session_event_port') {
+      this.eventPort = Number.isInteger(entry.eventPort) ? entry.eventPort : null;
     }
     if (options.emit !== false) this.emit('append', entry);
     return entry;
@@ -468,6 +481,18 @@ export class SessionLog extends EventEmitter {
   }
 
   /**
+   * 修改事件接收端口并追加记录；不重写会话头或旧记录。
+   * @param {number | null} port 新端口；null 表示释放。
+   * @returns {object} 追加的记录。
+   */
+  setEventPort(port) {
+    if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65_535)) {
+      throw new Error('事件端口必须是 1–65535 的整数或 null');
+    }
+    return this.append({ type: 'session_event_port', eventPort: port });
+  }
+
+  /**
    * 把图片写入会话目录，返回稳定引用。
    * @param {Buffer} data 图片字节。
    * @param {string} mediaType MIME。
@@ -475,7 +500,7 @@ export class SessionLog extends EventEmitter {
    */
   saveImage(data, mediaType) {
     const ext = IMAGE_TYPES.get(mediaType.toLowerCase());
-    if (ext === undefined) throw new Error(`不支持的图片类型：${mediaType}`);
+    if (ext === undefined) throw new Error(`Unsupported image type: ${mediaType}`);
     mkdirSync(this.assetsDir, { recursive: true, mode: 0o700 });
     const assetId = `${randomUUID()}.${ext}`;
     const file = join(this.assetsDir, assetId);
@@ -522,8 +547,11 @@ export class SessionLog extends EventEmitter {
       createdAt: this.header.createdAt,
       updatedAt: this.updatedAt,
       entryCount: this.entries.length,
+      contextTokens: contextTokensFromEntries(this.entries),
       imagePolicy: this.header.imagePolicy === true,
       ...(typeof this.header.modelId === 'string' ? { modelId: this.header.modelId } : {}),
+      mcPort: this.mcPort,
+      eventPort: this.eventPort,
     };
   }
 }
