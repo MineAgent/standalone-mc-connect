@@ -7,14 +7,29 @@
 export class LlmError extends Error {
   /**
    * @param {string} message 说明。
-   * @param {{ status?: number, providerMessage?: string }} [info] 附加信息。
+   * @param {{ status?: number, providerMessage?: string, cause?: unknown, retryable?: boolean, retryAfterMs?: number }} [info] 附加信息。
    */
   constructor(message, info = {}) {
-    super(message);
+    super(message, { cause: info.cause });
     this.name = 'LlmError';
     this.status = info.status;
     this.providerMessage = info.providerMessage;
+    this.retryable = info.retryable ?? ([408, 429].includes(info.status) || (info.status >= 500 && info.status < 600));
+    this.retryAfterMs = info.retryAfterMs;
   }
+}
+
+function retryAfterMs(value) {
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
+function readFailure(error, signal) {
+  if (signal?.aborted) return signal.reason ?? error;
+  if (error instanceof SyntaxError || error?.name === 'AbortError') return error;
+  return new LlmError(`读取模型响应失败：${error?.message ?? error}`, { cause: error, retryable: true });
 }
 
 /**
@@ -95,7 +110,7 @@ function providerErrorText(body) {
  * 读取 SSE 帧。
  * @param {Response} response fetch 响应。
  * @param {AbortSignal | undefined} signal 取消信号。
- * @param {(data: string) => void} onData 每个 data 事件。
+ * @param {(data: string, tail?: boolean) => void} onData 每个 data 事件，尾帧可能因断流而不完整。
  * @returns {Promise<void>} 读取完成。
  */
 async function readSse(response, signal, onData) {
@@ -111,7 +126,7 @@ async function readSse(response, signal, onData) {
   try {
     while (!done) {
       if (signal?.aborted) throw signal.reason ?? new DOMException('已取消', 'AbortError');
-      const { value, done: eof } = await reader.read();
+      const { value, done: eof } = await reader.read().catch((error) => { throw readFailure(error, signal); });
       done = eof;
       if (value !== undefined) buffer += decoder.decode(value, { stream: !eof });
       // 一次网络读取里可能同时到达多帧。每轮都必须从剩余 buffer 取帧，
@@ -134,8 +149,11 @@ async function readSse(response, signal, onData) {
       const dataLines = tail.split('\n')
         .filter((line) => line.startsWith('data:'))
         .map((line) => line.slice(5).trimStart());
-      if (dataLines.length > 0) onData(dataLines.join('\n'));
+      if (dataLines.length > 0) onData(dataLines.join('\n'), true);
     }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
   } finally {
     signal?.removeEventListener('abort', abort);
     reader.releaseLock();
@@ -197,10 +215,10 @@ export async function streamChat({
       signal,
     });
   } catch (error) {
-    if (signal?.aborted) throw signal.reason ?? error;
+    if (signal?.aborted || error?.name === 'AbortError') throw signal?.reason ?? error;
     throw new LlmError(
       `请求模型接口失败：${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
+      { cause: error, retryable: true },
     );
   }
 
@@ -216,13 +234,13 @@ export async function streamChat({
           : '模型接口返回错误';
     throw new LlmError(
       `${hint}（HTTP ${response.status}）${detail ? `：${detail}` : ''}`,
-      { status: response.status, providerMessage: detail },
+      { status: response.status, providerMessage: detail, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) },
     );
   }
 
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
   if (contentType.includes('application/json') && !contentType.includes('event-stream')) {
-    const parsed = await response.json();
+    const parsed = await response.json().catch((error) => { throw readFailure(error, signal); });
     const message = parsed?.choices?.[0]?.message;
     if (message === undefined) {
       throw new LlmError(`模型响应没有 message：${JSON.stringify(parsed).slice(0, 500)}`);
@@ -255,7 +273,7 @@ export async function streamChat({
   let usage;
   let sawDone = false;
 
-  await readSse(response, signal, (data) => {
+  await readSse(response, signal, (data, tail = false) => {
     if (sawDone) return;
     if (data === '[DONE]') {
       sawDone = true;
@@ -265,11 +283,13 @@ export async function streamChat({
     try {
       parsed = JSON.parse(data);
     } catch {
-      throw new LlmError(`模型流返回了无法解析的数据：${data.slice(0, 300)}`);
+      throw new LlmError(`模型流返回了无法解析的数据：${data.slice(0, 300)}`, { retryable: tail });
     }
     if (parsed?.error !== undefined) {
       const message = parsed.error?.message ?? parsed.error;
-      throw new LlmError(`模型流返回错误：${typeof message === 'string' ? message : JSON.stringify(message)}`);
+      throw new LlmError(`模型流返回错误：${typeof message === 'string' ? message : JSON.stringify(message)}`, {
+        status: Number(parsed.error?.status ?? parsed.error?.code) || undefined,
+      });
     }
     if (parsed?.usage !== undefined) usage = parsed.usage;
     const choice = parsed?.choices?.[0];
@@ -305,6 +325,9 @@ export async function streamChat({
 
   if (signal?.aborted) throw signal.reason ?? new DOMException('已取消', 'AbortError');
 
+  if (!sawDone && !finishReason) {
+    throw new LlmError('模型响应流提前断开，未收到结束标记。', { retryable: true });
+  }
   const toolCalls = [...calls.entries()]
     .sort(([a], [b]) => a - b)
     .map(([index, call]) => ({

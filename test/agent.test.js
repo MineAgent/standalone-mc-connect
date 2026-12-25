@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { AgentSession, SessionError } from '../src/agent/session.js';
+import { streamChat } from '../src/llm/client.js';
 import { Settings } from '../src/settings.js';
 import { SessionLog } from '../src/sessions/log.js';
 import { buildToolDefinitions } from '../src/tools/definitions.js';
@@ -331,6 +332,66 @@ test('会话启用图片后，当前模型关闭图片能力时拒绝继续而�
   }
 });
 
+test('模型流中断只重试当前步骤，不重复工具或提交残缺输出', async () => {
+  const root = tempRoot();
+  try {
+    let executions = 0;
+    const requests = [];
+    const { session, log } = makeSession({
+      root,
+      tools: { execute: async () => {
+        executions++;
+        return { content: [{ type: 'text', text: 'done' }] };
+      } },
+      llmCall: (options) => streamChat({ ...options, fetchImpl: async (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        if (requests.length === 1) return Response.json({ choices: [{ message: {
+          tool_calls: [{ id: 'first', function: { name: 'mc_player', arguments: '{}' } }],
+        } }] });
+        if (requests.length === 2) return new Response('data: {"choices":[{"delta":{"content":"残片"}}]}\n\n');
+        return Response.json({ choices: [{ message: { content: '成功' } }] });
+      } }),
+    });
+    session.sendUserMessage('执行');
+    await session.activePromise;
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[1], requests[2]);
+    assert.equal(executions, 1);
+    assert.deepEqual(log.entries.filter((e) => e.type === 'assistant_message').map((e) => e.content[0]?.text), [undefined, '成功']);
+    assert.equal(session.status, 'idle');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('重试等待期间停止会取消后续请求，并保留排队的上下文', async () => {
+  const root = tempRoot();
+  try {
+    let calls = 0;
+    const { session, log } = makeSession({
+      root, tools: {},
+      llmCall: (options) => streamChat({ ...options, fetchImpl: async () => {
+        calls++;
+        throw new TypeError('fetch failed');
+      } }),
+    });
+    let waiting = false;
+    session.on('event', (event) => {
+      if (event.type === 'run' && event.message?.includes('重试')) waiting = true;
+    });
+    session.sendUserMessage('执行');
+    await waitFor(() => waiting);
+    const pending = session.injectContext({ kind: 'mc-event' }, [{ type: 'text', text: '事件' }]);
+    await session.stop();
+    assert.equal(calls, 1);
+    assert.equal(session.status, 'idle');
+    assert.equal(log.entries.filter((e) => e.pendingId === pending.id).length, 1);
+    assert.equal(log.entries.find((e) => e.type === 'run_finished').status, 'stopped');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('停止会中止模型流、记录停止并保持会话可继续', async () => {
   const root = tempRoot();
   try {
@@ -524,13 +585,16 @@ test('运行中收到的用户消息和订阅事件先记 pending_input，当前
   }
 });
 
-test('停止时丢弃尚未提交的待处理输入，并记录取消的助手步骤结束', async () => {
+test('思考中停止时只取消排队的用户消息，保留注入上下文供续聊且不自动唤醒', async () => {
   const root = tempRoot();
   try {
     let releaseStarted;
     const started = new Promise((resolve) => { releaseStarted = resolve; });
     let session;
-    const llmCall = async ({ signal }) => {
+    const seen = [];
+    const llmCall = async ({ signal, messages }) => {
+      seen.push(messages);
+      if (seen.length > 1) return { content: '已继续', reasoning: '', toolCalls: [] };
       releaseStarted();
       await new Promise((_resolve, reject) => {
         const abort = () => reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }));
@@ -547,10 +611,17 @@ test('停止时丢弃尚未提交的待处理输入，并记录取消的助手�
     session = made.session;
     session.sendUserMessage('消息1');
     await started;
+    const event = session.injectContext({ kind: 'mc-event', subscriptionId: 's' }, [{ type: 'text', text: '聊天事件' }]);
     const pending = session.sendUserMessage('等待中被停止');
+    const result = session.injectContext({ kind: 'tool', jobId: 'j' }, [{ type: 'text', text: '工具结果' }]);
     assert.equal(pending.type, 'pending_input');
     await session.stop();
     const entries = made.log.entries;
+    const committed = entries.filter((entry) => entry.type === 'context_message' && entry.pendingId);
+    assert.deepEqual(committed.map((entry) => entry.pendingId), [event.id, result.id]);
+    assert.deepEqual(committed.map((entry) => entry.source), [event.source, result.source]);
+    assert.equal(seen.length, 1);
+    assert.equal(session.active, false);
     assert.equal(entries.some((entry) => entry.type === 'user_message' && entry.content[0]?.text === '等待中被停止'), false);
     const discarded = entries.find((entry) => entry.type === 'pending_discarded');
     assert.deepEqual(discarded.pendingIds, [pending.id]);
@@ -558,6 +629,14 @@ test('停止时丢弃尚未提交的待处理输入，并记录取消的助手�
     assert.equal(finished.status, 'aborted');
     assert.equal(entries.some((entry) => entry.type === 'run_finished' && entry.status === 'stopped'), true);
     assert.match(entries.at(-1).content[0].text, /The user stopped the current session activity/);
+    const reloaded = SessionLog.load(made.log.dir);
+    assert.deepEqual(reloaded.entries.filter((entry) => entry.pendingId).map((entry) => entry.pendingId), [event.id, result.id]);
+    session.sendUserMessage('继续');
+    await session.activePromise;
+    assert.equal(seen.length, 2);
+    assert.deepEqual(seen[1].slice(1).map((message) => message.content), [
+      '消息1', '聊天事件', '工具结果', reloaded.entries.at(-1).content[0].text, '继续',
+    ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

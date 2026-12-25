@@ -3,10 +3,13 @@
 
 import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { buildModelContext } from './context.js';
 import { normalizeAnswers } from './questions.js';
 import { streamChat } from '../llm/client.js';
 import { normalizeTokenUsage } from '../llm/usage.js';
+
+const RETRY_DELAYS_MS = [1000, 2000, 4000];
 
 /**
  * 会话操作错误，会作为 API 错误返回。
@@ -299,13 +302,16 @@ export class AgentSession extends EventEmitter {
   }
 
   /**
-   * 停止时丢弃尚未提交的待处理输入，并在日志中留下丢弃标记。
+   * 停止时只取消未处理的用户指令。已收到的事件和工具结果按原顺序入账，不唤醒模型。
    * @param {string} reason 原因。
    */
-  #discardPending(reason) {
-    const pendingIds = this.pendingInputs.map((item) => item.id);
-    this.pendingInputs = [];
-    if (pendingIds.length > 0) this.log.appendPendingDiscarded(pendingIds, reason);
+  #settlePendingOnStop(reason) {
+    const userIds = this.pendingInputs.filter((item) => item.kind === 'user').map((item) => item.id);
+    if (userIds.length > 0) {
+      this.log.appendPendingDiscarded(userIds, reason);
+      this.pendingInputs = this.pendingInputs.filter((item) => item.kind !== 'user');
+    }
+    this.#commitPending();
   }
 
   /**
@@ -355,6 +361,7 @@ export class AgentSession extends EventEmitter {
     try {
       this.log.append({ type: 'run_started', runId });
       if (!this.stopping) this.#commitPending();
+      let retries = 0;
       while (!signal.aborted) {
         const model = this.#usableModel();
         const context = buildModelContext(this.log, {
@@ -398,8 +405,19 @@ export class AgentSession extends EventEmitter {
             status = 'stopped';
             break;
           }
+          // 仅重试尚未提交的模型步骤，不重放工具，也不提前提交排队输入。
+          if ((error?.retryable || error?.name === 'TimeoutError') && retries < RETRY_DELAYS_MS.length) {
+            const waitMs = Math.max(RETRY_DELAYS_MS[retries], error.retryAfterMs ?? 0);
+            if (waitMs > 60_000) throw error;
+            retries += 1;
+            this.#setStatus('running', `模型请求失败，${Math.ceil(waitMs / 1000)} 秒后重试（${retries}/${RETRY_DELAYS_MS.length}）`);
+            await delay(waitMs, undefined, { signal });
+            if (!signal.aborted) this.#setStatus('running');
+            continue;
+          }
           throw error;
         }
+        retries = 0;
         if (signal.aborted) {
           this.streamId = undefined;
           this.#appendAssistantFinished(streamId, runId, 'aborted');
@@ -854,7 +872,7 @@ export class AgentSession extends EventEmitter {
     await Promise.allSettled(jobs.map((job) => job.promise));
     await this.eventHub.stopSession(this.id, reason, false);
     if (this.activePromise !== undefined) await this.activePromise.catch(() => {});
-    this.#discardPending(reason);
+    this.#settlePendingOnStop(reason);
 
     const isUserStop = reason === '用户停止';
     this.log.appendContext(

@@ -193,6 +193,15 @@ test('配置 reasoningEffort 时发送 reasoning_effort，未配置时不发送�
   }
 });
 
+test('模型请求区分临时错误与不可重试错误，并解析 Retry-After', async () => {
+  for (const status of [400, 401, 403, 404, 408, 429, 500, 502, 503, 504]) {
+    await assert.rejects(streamChat({
+      settings: { baseUrl: 'http://localhost', apiKey: 'k', model: 'm' }, messages: [], tools: [],
+      fetchImpl: async () => new Response('error', { status, headers: { 'Retry-After': '12' } }),
+    }), { status, retryable: [408, 429, 500, 502, 503, 504].includes(status), retryAfterMs: 12000 });
+  }
+});
+
 test('HTTP 错误保留状态码和提供方说明；测试连接也报告错误', async () => {
   const server = await fakeLlm((_request, response) => {
     response.writeHead(401, { 'content-type': 'application/json' });
