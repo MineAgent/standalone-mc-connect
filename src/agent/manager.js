@@ -202,7 +202,7 @@ export class SessionManager {
       const label = ownerSession === undefined ? owner : `${ownerSession.log.title || '新会话'}（${owner}）`;
       throw httpError(`事件端口 ${port} 已被会话“${label}”占用，请指定其他端口或先释放该端口。`, 409);
     }
-    if (session.releasingPort || session.stopping || session.active || session.jobs.size > 0 || session.pendingQuestion !== undefined) {
+    if (session.releasingPort || session.stopping || session.active || session.jobs.size > 0 || session.pendingQuestion !== undefined || session.pendingApproval !== undefined) {
       throw httpError('会话正在运行，请先停止当前活动再修改事件端口。', 409);
     }
     if (session.log.eventPort === port) return session;

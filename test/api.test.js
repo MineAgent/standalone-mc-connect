@@ -208,6 +208,75 @@ test('3423 API：设置不回传 Key，会话不删除，聊天与提问走同�
     assert.equal(created.data.session.model.id, modelId);
     assert.equal(created.data.session.model.name, 'Fake A');
     const sessionId = created.data.session.id;
+    assert.equal(created.data.session.approval, null);
+
+    // 每次工具调用都必须经页面批准；拒绝不会执行工具。
+    script.push({
+      content: '',
+      toolCalls: [{ id: 'approve-call-1', name: 'get_mc_event_types', arguments: '{}' }],
+    });
+    script.push({ content: '已批准并继续' });
+    await json(`/api/sessions/${sessionId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ text: '批准测试' }),
+    });
+    await waitFor(async () => {
+      const current = await json(`/api/sessions/${sessionId}`);
+      return current.data.session.approval?.callId === 'approve-call-1';
+    });
+    const awaiting = (await json(`/api/sessions/${sessionId}`)).data.session;
+    assert.equal(awaiting.status, 'waiting_user');
+    assert.equal(awaiting.approval.name, 'get_mc_event_types');
+    assert.deepEqual(awaiting.approval.arguments, {});
+    assert.equal(awaiting.entries.some((entry) => entry.type === 'tool_result'), false);
+    const wrongApproval = await json(`/api/sessions/${sessionId}/approvals/wrong-call/approve`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(wrongApproval.response.status, 409);
+    const approved = await json(`/api/sessions/${sessionId}/approvals/approve-call-1/approve`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(approved.response.status, 200);
+    await waitFor(async () => {
+      const current = await json(`/api/sessions/${sessionId}`);
+      return current.data.session.entries.some(
+        (entry) => entry.type === 'assistant_message' && entry.content[0]?.text === '已批准并继续',
+      );
+    });
+    const approvedResult = (await json(`/api/sessions/${sessionId}`)).data.session.entries
+      .find((entry) => entry.type === 'tool_result' && entry.callId === 'approve-call-1');
+    assert.equal(approvedResult.status, 'ok');
+
+    script.push({
+      content: '',
+      toolCalls: [{ id: 'reject-call-1', name: 'mc_stop_lua', arguments: '{"id":"none"}' }],
+    });
+    script.push({ content: '已收到拒绝' });
+    await json(`/api/sessions/${sessionId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ text: '拒绝测试' }),
+    });
+    await waitFor(async () => {
+      const current = await json(`/api/sessions/${sessionId}`);
+      return current.data.session.approval?.callId === 'reject-call-1';
+    });
+    const rejected = await json(`/api/sessions/${sessionId}/approvals/reject-call-1/reject`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(rejected.response.status, 200);
+    await waitFor(async () => {
+      const current = await json(`/api/sessions/${sessionId}`);
+      return current.data.session.entries.some(
+        (entry) => entry.type === 'assistant_message' && entry.content[0]?.text === '已收到拒绝',
+      );
+    });
+    const rejectedResult = (await json(`/api/sessions/${sessionId}`)).data.session.entries
+      .find((entry) => entry.type === 'tool_result' && entry.callId === 'reject-call-1');
+    assert.equal(rejectedResult.status, 'rejected');
+
     const usedDelete = await json(`/api/models/${modelId}`, { method: 'DELETE' });
     assert.equal(usedDelete.response.status, 409);
     assert.match(usedDelete.data.error, /正被 1 个会话使用/);
@@ -258,6 +327,15 @@ test('3423 API：设置不回传 Key，会话不删除，聊天与提问走同�
       method: 'POST',
       body: JSON.stringify({ text: '问我' }),
     });
+    await waitFor(async () => {
+      const current = await json(`/api/sessions/${sessionId}`);
+      return current.data.session.approval?.callId === 'ask-call-1';
+    });
+    const askApproved = await json(`/api/sessions/${sessionId}/approvals/ask-call-1/approve`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(askApproved.response.status, 200);
     await waitFor(async () => {
       const current = await json(`/api/sessions/${sessionId}`);
       return current.data.session.question?.callId === 'ask-call-1';

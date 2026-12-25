@@ -70,6 +70,14 @@ async function waitFor(predicate, timeoutMs = 2_000) {
   throw new Error('等待条件超时');
 }
 
+function autoApproveAll(session) {
+  const listener = (event) => {
+    if (event.type === 'approval' && event.approval) session.approveToolCall(event.approval.callId);
+  };
+  session.on('event', listener);
+  return () => session.off('event', listener);
+}
+
 test('wait completion and question cancellation use English model-facing text', async () => {
   const root = tempRoot();
   try {
@@ -123,6 +131,7 @@ test('Agent 按顺序调用工具并把模型步骤、工具参数和结果写�
       },
     };
     const { session, log } = makeSession({ root, llmCall, tools });
+    autoApproveAll(session);
     const entry = session.sendUserMessage('测试');
     assert.equal(entry.type, 'user_message');
     await session.activePromise;
@@ -221,6 +230,7 @@ test('ask_user_question 暂停运行直到网页回答，回答进入工具结�
       },
     };
     const { session, log } = makeSession({ root, llmCall, tools });
+    autoApproveAll(session);
     session.sendUserMessage('问我');
     await waitFor(() => session.pendingQuestion?.callId === 'ask-1');
     assert.equal(session.status, 'waiting_user');
@@ -273,6 +283,7 @@ test('后台任务完成会作为上下文消息唤醒一个新的 Agent 运行'
       },
     };
     const { session, log } = makeSession({ root, llmCall, tools });
+    autoApproveAll(session);
     session.sendUserMessage('提交任务');
     await session.activePromise;
     assert.equal(calls, 2);
@@ -352,6 +363,7 @@ test('模型流中断只重试当前步骤，不重复工具或提交残缺输�
         return Response.json({ choices: [{ message: { content: '成功' } }] });
       } }),
     });
+    autoApproveAll(session);
     session.sendUserMessage('执行');
     await session.activePromise;
     assert.equal(requests.length, 3);
@@ -550,6 +562,7 @@ test('运行中收到的用户消息和订阅事件先记 pending_input，当前
     };
     const made = makeSession({ root, llmCall, tools });
     session = made.session;
+    autoApproveAll(session);
     const first = session.sendUserMessage('消息1');
     assert.equal(first.type, 'user_message');
     await session.activePromise;
@@ -637,6 +650,122 @@ test('思考中停止时只取消排队的用户消息，保留注入上下文�
     assert.deepEqual(seen[1].slice(1).map((message) => message.content), [
       '消息1', '聊天事件', '工具结果', reloaded.entries.at(-1).content[0].text, '继续',
     ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('默认每次工具调用都需要批准，拒绝不执行且模型收到拒绝结果', async () => {
+  const root = tempRoot();
+  try {
+    const executed = [];
+    let round = 0;
+    const seen = [];
+    const llmCall = async ({ messages }) => {
+      seen.push(messages);
+      round += 1;
+      if (round === 1) {
+        return {
+          content: '',
+          reasoning: '',
+          toolCalls: [
+            { id: 'call-reject', name: 'mc_stop_lua', arguments: '{"id":"missing"}' },
+            { id: 'call-approve', name: 'wait', arguments: '{"waitMs":10}' },
+          ],
+        };
+      }
+      const results = messages.filter((message) => message.role === 'tool');
+      assert.equal(results.length, 2);
+      assert.match(results[0].content, /rejected/);
+      assert.match(results[1].content, /已执行/);
+      return { content: '按批准结果处理', reasoning: '', toolCalls: [] };
+    };
+    const tools = {
+      async execute(name, args) {
+        executed.push({ name, args });
+        return { content: [{ type: 'text', text: '已执行' }] };
+      },
+    };
+    const { session, log } = makeSession({ root, llmCall, tools });
+    assert.equal('autoAllowToolCalls' in session.snapshot(), false);
+    assert.equal(session.snapshot().approval, null);
+    session.sendUserMessage('执行两个工具');
+    await waitFor(() => session.pendingApproval?.callId === 'call-reject');
+    assert.equal(session.status, 'waiting_user');
+    assert.deepEqual(session.snapshot().approval, {
+      callId: 'call-reject',
+      name: 'mc_stop_lua',
+      arguments: { id: 'missing' },
+      createdAt: session.pendingApproval.createdAt,
+    });
+    assert.equal(executed.length, 0);
+    assert.throws(() => session.approveToolCall('wrong-id'), /不匹配/);
+    session.rejectToolCall('call-reject');
+    await waitFor(() => session.pendingApproval?.callId === 'call-approve');
+    assert.equal(executed.length, 0);
+    session.approveToolCall('call-approve');
+    await session.activePromise;
+    assert.deepEqual(executed, [{ name: 'wait', args: { waitMs: 10 } }]);
+    assert.equal(session.status, 'idle');
+    const results = log.entries.filter((entry) => entry.type === 'tool_result');
+    assert.deepEqual(results.map((entry) => [entry.callId, entry.status]), [
+      ['call-reject', 'rejected'],
+      ['call-approve', 'ok'],
+    ]);
+    assert.match(results[0].content[0].text, /not executed/);
+    assert.equal(seen.length, 2);
+    assert.equal(log.entries.some((entry) => entry.type === 'assistant_message' && entry.content[0]?.text === '按批准结果处理'), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('等待批准时停止会取消工具调用且不执行，可继续对话', async () => {
+  const root = tempRoot();
+  try {
+    let executions = 0;
+    let calls = 0;
+    const seen = [];
+    const llmCall = async ({ messages }) => {
+      calls += 1;
+      seen.push(messages);
+      if (calls === 1) {
+        return {
+          content: '',
+          reasoning: '',
+          toolCalls: [{ id: 'call-stop', name: 'wait', arguments: '{"waitMs":10}' }],
+        };
+      }
+      const result = messages.find((message) => message.role === 'tool');
+      assert.equal(result.tool_call_id, 'call-stop');
+      assert.match(result.content, /stopped|not executed|interrupted/i);
+      return { content: '继续完成', reasoning: '', toolCalls: [] };
+    };
+    const tools = {
+      async execute() {
+        executions += 1;
+        return { content: [] };
+      },
+    };
+    const { session, log } = makeSession({ root, llmCall, tools });
+    session.sendUserMessage('开始');
+    await waitFor(() => session.pendingApproval?.callId === 'call-stop');
+    await session.stop();
+    assert.equal(executions, 0);
+    assert.equal(session.status, 'idle');
+    assert.equal(session.pendingApproval, undefined);
+    const result = log.entries.find((entry) => entry.type === 'tool_result' && entry.callId === 'call-stop');
+    assert.equal(result.status, 'cancelled');
+    assert.match(result.content[0].text, /user stopped|not executed/);
+    const stopped = log.entries.filter((entry) => entry.type === 'run_finished').at(-1);
+    assert.equal(stopped.status, 'stopped');
+    assert.match(log.entries.at(-1).content[0].text, /pending tool approvals/);
+
+    session.sendUserMessage('继续');
+    await session.activePromise;
+    assert.equal(calls, 2);
+    assert.equal(executions, 0);
+    assert.equal(log.entries.some((entry) => entry.type === 'assistant_message' && entry.content[0]?.text === '继续完成'), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

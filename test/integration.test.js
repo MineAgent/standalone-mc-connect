@@ -127,6 +127,15 @@ test('真实后台 mc_request 完成后唤醒 Agent，服务侧不需要额外�
     });
     await waitFor(async () => {
       const snapshot = (await env.json(`/api/sessions/${id}`)).data.session;
+      return snapshot.approval?.callId === 'mc-1';
+    });
+    const approved = await env.json(`/api/sessions/${id}/approvals/mc-1/approve`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(approved.status, 200);
+    await waitFor(async () => {
+      const snapshot = (await env.json(`/api/sessions/${id}`)).data.session;
       return snapshot.entries.some(
         (entry) => entry.type === 'assistant_message' && entry.content[0]?.text === '收到后台结果',
       );
@@ -171,6 +180,15 @@ test('订阅工具打开真实事件端口，游戏事件到达后唤醒 Agent',
       method: 'POST',
       body: JSON.stringify({ text: '订阅聊天' }),
     });
+    await waitFor(async () => {
+      const snapshot = (await env.json(`/api/sessions/${id}`)).data.session;
+      return snapshot.approval?.callId === 'sub-1';
+    });
+    const approved = await env.json(`/api/sessions/${id}/approvals/sub-1/approve`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(approved.status, 200);
     await waitFor(async () => {
       const snapshot = (await env.json(`/api/sessions/${id}`)).data.session;
       return snapshot.subscription?.subscription_id !== undefined;

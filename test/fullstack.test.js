@@ -136,6 +136,15 @@ test('真实 HTTP 模型接口路径：流式工具调用、页面回答、工�
     assert.equal(sent.status, 200);
     await waitFor(async () => {
       const snapshot = (await json(`/api/sessions/${id}`)).data.session;
+      return snapshot.approval?.callId === 'model-ask-call';
+    });
+    const approved = await json(`/api/sessions/${id}/approvals/model-ask-call/approve`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(approved.status, 200);
+    await waitFor(async () => {
+      const snapshot = (await json(`/api/sessions/${id}`)).data.session;
       return snapshot.question?.callId === 'model-ask-call';
     });
     assert.equal(modelCalls.length, 1);

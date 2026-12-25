@@ -431,6 +431,15 @@ export function createHttpServer(app) {
       response.end(image.data);
       return;
     }
+    const approvalMatch = /^\/approvals\/([^/]+)\/(approve|reject)$/.exec(rest);
+    if (approvalMatch !== null && method === 'POST') {
+      const callId = decodeURIComponent(approvalMatch[1]);
+      await readJson(request).catch(() => ({}));
+      if (approvalMatch[2] === 'approve') session.approveToolCall(callId);
+      else session.rejectToolCall(callId);
+      sendJson(response, 200, { ok: true });
+      return;
+    }
     const questionMatch = /^\/questions\/([^/]+)\/(answer|cancel)$/.exec(rest);
     if (questionMatch !== null && method === 'POST') {
       const callId = decodeURIComponent(questionMatch[1]);

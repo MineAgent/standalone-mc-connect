@@ -211,3 +211,7 @@ html[data-theme="dark"] .pending-input-label{color:#d0d0d0}
 html[data-theme="dark"] .pending-input-content .content-text{color:#bcbcbc}
 .port-fields{display:grid;grid-template-columns:1fr 1fr;gap:10px}.port-fields .field{margin:14px 0 0}@media(max-width:760px){.port-fields{grid-template-columns:1fr}}
 .composer-info{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}.composer-info>.muted{font-size:10px}.context-usage{font-size:10px;line-height:1.5;white-space:nowrap;padding:2px 6px;border-radius:5px;background:#f0f0f0;color:#737373;font-variant-numeric:tabular-nums}html[data-theme="dark"] .context-usage{background:#282828;color:#a0a0a0}@media(max-width:760px){.composer-info>.muted{font-size:9px}.context-usage{font-size:9px;padding:2px 5px}}
+.text-button.active{font-weight:650}
+.approval-details .muted{margin:0 0 3px;font-size:10px}
+.approval-tool-name{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;font-weight:650;margin-bottom:7px;overflow-wrap:anywhere}
+.approval-arguments{max-height:180px;margin:0}

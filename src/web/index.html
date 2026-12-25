@@ -31,7 +31,7 @@
   <main class="main">
     <header class="topbar">
       <button id="sidebar-toggle" class="icon-button" aria-label="折叠会话栏" aria-expanded="true" aria-controls="sidebar" title="折叠会话栏">☰</button>
-      <div class="session-heading"><h1 id="session-title">开始你的下一次探索</h1><div class="session-meta"><span id="run-badge" class="badge">未选择会话</span><span id="session-model" class="session-model">尚未选择会话模型</span><span id="session-image-support" class="session-image-support" hidden></span><span id="session-ports" class="session-image-support" hidden></span><button id="release-port" class="text-button" type="button" hidden>释放端口</button><button id="set-port" class="text-button" type="button" hidden>设置端口</button><span id="connection-status" class="muted"></span></div></div>
+      <div class="session-heading"><h1 id="session-title">开始你的下一次探索</h1><div class="session-meta"><span id="run-badge" class="badge">未选择会话</span><span id="session-model" class="session-model">尚未选择会话模型</span><span id="session-image-support" class="session-image-support" hidden></span><span id="session-ports" class="session-image-support" hidden></span><button id="release-port" class="text-button" type="button" hidden>释放端口</button><button id="set-port" class="text-button" type="button" hidden>设置端口</button><button id="auto-allow-tools" class="text-button" type="button" aria-pressed="false" title="开启后当前浏览器中的所有会话都自动批准工具调用（仅保存在本机浏览器）" hidden>自动允许工具调用：关</button><span id="connection-status" class="muted"></span></div></div>
     </header>
 
     <div id="configuration-notice" class="notice warning" hidden><span id="configuration-text">尚无可用模型，请在设置里添加模型或配置 API Key。</span><button class="text-button settings-trigger">前往设置 →</button></div>
@@ -45,6 +45,7 @@
       <button id="scroll-bottom" class="button scroll-bottom" hidden>↓ 回到底部</button>
     </section>
 
+    <section id="approval-panel" class="question-panel approval-panel" aria-label="工具调用等待批准" hidden></section>
     <section id="question-panel" class="question-panel" aria-label="助手正在询问" hidden></section>
     <footer id="composer-area" class="composer-area">
       <div id="pending-inputs" class="pending-inputs" hidden></div>

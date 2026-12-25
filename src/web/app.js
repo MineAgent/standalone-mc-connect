@@ -7,7 +7,9 @@ const state = {
   source: null, selectionVersion: 0, streams: new Map(),
   drafts: new Map(), sending: new Set(), stopping: new Set(),
   questionPending: new Set(), answeredQuestions: new Set(),
-  renderedQuestion: null, creating: false, saving: false, modelBusy: false,
+  approvalPending: new Set(), autoApprovePending: new Set(), decidedApprovals: new Set(),
+  renderedQuestion: null, renderedApproval: null, autoApproveTools: false,
+  creating: false, saving: false, modelBusy: false,
   renaming: false, listRequest: 0, listTimer: null, nearBottom: true, autoScroll: true,
   settingsVersion: 0, settingsLoading: false, renamingId: null,
   editingModelId: null, deletingModelId: null, newSessionModelId: null,
@@ -17,7 +19,7 @@ const state = {
 };
 
 const statusLabels = { idle: '准备就绪', running: '正在运行', waiting_user: '等待你的回答', error: '运行出错' };
-const toolStatuses = { ok: '已完成', error: '执行出错', cancelled: '已取消', unknown: '结果未知' };
+const toolStatuses = { ok: '已完成', error: '执行出错', cancelled: '已取消', rejected: '已拒绝', unknown: '结果未知' };
 
 function node(tag, className, text) {
   const element = document.createElement(tag);
@@ -134,6 +136,10 @@ function toggleTheme() {
 
 function storedAutoScroll() {
   try { return localStorage.getItem('mineagent.autoScroll') !== 'off'; } catch { return true; }
+}
+
+function storedAutoApproveTools() {
+  try { return localStorage.getItem('mineagent.autoApproveTools') === 'on'; } catch { return false; }
 }
 
 function applyAutoScroll() {
@@ -345,6 +351,7 @@ async function selectSession(id, initialSnapshot) {
   state.snapshot = null;
   state.streams.clear();
   state.renderedQuestion = null;
+  state.renderedApproval = null;
   state.nearBottom = true;
   $('scroll-bottom').hidden = true;
   $('message-input').value = state.drafts.get(id) || '';
@@ -354,6 +361,10 @@ async function selectSession(id, initialSnapshot) {
   $('messages').replaceChildren(streamContainer);
   $('question-panel').replaceChildren();
   $('question-panel').hidden = true;
+  if ($('approval-panel')) {
+    $('approval-panel').replaceChildren();
+    $('approval-panel').hidden = true;
+  }
   if ($('pending-inputs')) {
     $('pending-inputs').replaceChildren();
     $('pending-inputs').hidden = true;
@@ -458,6 +469,16 @@ function handleEvent(event) {
     case 'question':
       if (state.snapshot) { state.snapshot.question = event.question; renderQuestion(); updateComposer(); }
       break;
+    case 'approval':
+      if (state.snapshot) {
+        state.snapshot.approval = event.approval ?? null;
+        if (event.approval?.callId) state.decidedApprovals.delete(approvalKey(state.selectedId, event.approval.callId));
+        renderApproval();
+        renderSessionHeader();
+        updateComposer();
+        maybeAutoApprove();
+      }
+      break;
     case 'jobs':
       if (state.snapshot && Array.isArray(event.jobs)) {
         state.snapshot.jobs = event.jobs;
@@ -557,7 +578,9 @@ function renderCurrentSession() {
   renderSessionHeader();
   renderChat();
   renderQuestion();
+  renderApproval();
   renderServiceStatus();
+  maybeAutoApprove();
 }
 
 function renderContextUsage() {
@@ -597,8 +620,21 @@ function renderSessionHeader() {
       : '当前会话仅支持纯文本';
   }
   document.title = `${snapshot.title || '新会话'} · MineAgent`;
-  $('run-badge').textContent = statusLabels[snapshot.status] || snapshot.status || '准备就绪';
+  $('run-badge').textContent = snapshot.status === 'waiting_user' && snapshot.approval
+    ? '等待你的批准'
+    : statusLabels[snapshot.status] || snapshot.status || '准备就绪';
   $('run-badge').className = `badge ${['running', 'waiting_user', 'error'].includes(snapshot.status) ? snapshot.status : ''}`;
+  const allowTools = $('auto-allow-tools');
+  if (allowTools) {
+    const enabled = state.autoApproveTools === true;
+    allowTools.hidden = false;
+    allowTools.setAttribute('aria-pressed', String(enabled));
+    allowTools.textContent = enabled ? '✓ 自动允许工具调用：开' : '自动允许工具调用：关';
+    allowTools.className = `text-button${enabled ? ' active' : ''}`;
+    allowTools.title = enabled
+      ? '浏览器会自动批准所有待批准的工具调用（仅保存在本机浏览器）；点击改为逐次手动批准'
+      : '浏览器不会自动批准工具调用；点击改为自动允许（仅保存在本机浏览器）';
+  }
   const rawLog = $('raw-log');
   if (rawLog) {
     rawLog.href = `${sessionPath()}/log`;
@@ -653,7 +689,8 @@ function renderPortControls() {
     || snapshot.running === true
     || ['running', 'waiting_user'].includes(snapshot.status)
     || (Array.isArray(snapshot.jobs) && snapshot.jobs.length > 0)
-    || snapshot.question !== null && snapshot.question !== undefined;
+    || snapshot.question !== null && snapshot.question !== undefined
+    || snapshot.approval !== null && snapshot.approval !== undefined;
   release.disabled = busy;
   release.title = ready ? (busy ? '会话正在运行，先停止后再释放端口' : '释放当前会话的事件接收端口') : '';
   set.disabled = busy || Boolean(snapshot.subscription);
@@ -802,9 +839,10 @@ function contextLabel(source = {}) {
 function toolCard(call, result, callAt) {
   const card = node('details', 'tool-card');
   const header = node('summary', 'tool-header');
+  const awaitingApproval = !result && call?.id && state.snapshot?.approval?.callId === call.id;
   const status = result ? result.status : 'pending';
   header.append(node('span', 'tool-name', call?.name || result?.name || '工具调用'));
-  header.append(node('span', `tool-status ${['ok', 'error', 'cancelled', 'unknown', 'pending'].includes(status) ? status : ''}`, result ? toolStatuses[status] || status : '等待结果'));
+  header.append(node('span', `tool-status ${['ok', 'error', 'cancelled', 'rejected', 'unknown', 'pending'].includes(status) ? status : ''}`, result ? toolStatuses[status] || status : awaitingApproval ? '等待批准' : '等待结果'));
   header.append(timeNode(callAt || result?.at));
   const body = node('div', 'tool-body');
   if (call) {
@@ -1043,6 +1081,7 @@ function updateComposer() {
     running
     || state.snapshot?.jobs?.length
     || state.snapshot?.question
+    || state.snapshot?.approval
     || state.snapshot?.subscription
   );
   $('stop-run').disabled = state.stopping.has(state.selectedId);
@@ -1096,6 +1135,146 @@ async function stopRun() {
     }
   } catch (error) { notify(`停止失败：${errorMessage(error)}`, 'error'); }
   finally { state.stopping.delete(id); updateComposer(); }
+}
+
+function approvalKey(id, callId) { return `${id}:${callId}`; }
+
+function toggleAutoAllowTools() {
+  if (!state.snapshot) return;
+  state.autoApproveTools = !state.autoApproveTools;
+  try {
+    localStorage.setItem('mineagent.autoApproveTools', state.autoApproveTools ? 'on' : 'off');
+  } catch { /* Storage may be disabled. */ }
+  renderSessionHeader();
+  updateComposer();
+  if (state.autoApproveTools) {
+    notify('已在本机浏览器开启自动允许工具调用：所有会话都会自动批准工具调用。');
+    maybeAutoApprove();
+  } else {
+    notify('已关闭自动允许工具调用：之后工具调用需要手动批准。');
+  }
+}
+
+function maybeAutoApprove() {
+  const approval = state.snapshot?.approval;
+  const id = state.selectedId;
+  if (!state.autoApproveTools || !id || !approval) return;
+  const key = approvalKey(id, approval.callId);
+  if (state.decidedApprovals.has(key) || state.approvalPending.has(key) || state.autoApprovePending.has(key)) return;
+  state.autoApprovePending.add(key);
+  if (state.renderedApproval === key) updateApprovalButtons(key);
+  (async () => {
+    try {
+      await api(`${sessionPath(id)}/approvals/${encodeURIComponent(approval.callId)}/approve`, { method: 'POST', body: {} });
+      state.decidedApprovals.add(key);
+      if (id === state.selectedId && state.snapshot?.approval?.callId === approval.callId) {
+        state.snapshot.approval = null;
+        renderApproval();
+        renderSessionHeader();
+        updateComposer();
+      }
+      notify('已自动批准工具调用。');
+    } catch (error) {
+      if (id === state.selectedId) {
+        const errorElement = $('approval-panel').querySelector('.error-text');
+        if (errorElement) {
+          errorElement.textContent = `自动批准失败：${errorMessage(error)}`;
+          errorElement.hidden = false;
+        }
+        notify(`自动批准工具调用失败：${errorMessage(error)}`, 'error');
+      }
+    } finally {
+      state.autoApprovePending.delete(key);
+      if (state.renderedApproval === key) updateApprovalButtons(key);
+    }
+  })();
+}
+
+function renderApproval() {
+  const approval = state.snapshot?.approval;
+  const panel = $('approval-panel');
+  if (!panel) return;
+  const key = approval ? approvalKey(state.selectedId, approval.callId) : null;
+  if (!approval || state.decidedApprovals.has(key)) {
+    panel.hidden = true;
+    panel.replaceChildren();
+    state.renderedApproval = null;
+    return;
+  }
+  if (state.renderedApproval === key) {
+    panel.hidden = false;
+    updateApprovalButtons(key);
+    return;
+  }
+  state.renderedApproval = key;
+  const id = state.selectedId;
+  const form = node('form', 'question-form approval-form');
+  form.append(
+    node('h2', 'question-title', '模型请求调用工具，需要你的批准'),
+    node('p', 'question-intro', '批准后才会执行这次工具调用。拒绝后不会执行，模型会收到拒绝结果并可继续说明或改选其他操作。'),
+  );
+  const card = node('div', 'question-fieldset approval-details');
+  card.append(node('div', 'approval-tool-name', approval.name || '未命名工具'));
+  card.append(node('p', 'muted', '调用参数'));
+  card.append(node('pre', 'approval-arguments', pretty(approval.arguments ?? {})));
+  form.append(card);
+  const error = node('p', 'error-text');
+  error.setAttribute('role', 'status');
+  error.hidden = true;
+  const actions = node('div', 'question-actions');
+  actions.append(node('span', 'muted', `请求时间 ${timeText(approval.createdAt)}`));
+  const reject = node('button', 'button stop', '拒绝');
+  reject.type = 'button';
+  const approve = node('button', 'button primary', '批准并执行');
+  approve.type = 'submit';
+  actions.append(reject, approve);
+  form.append(error, actions);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    submitApproval(id, approval.callId, 'approve', error);
+  });
+  reject.addEventListener('click', () => submitApproval(id, approval.callId, 'reject', error));
+  panel.replaceChildren(form);
+  panel.hidden = false;
+  updateApprovalButtons(key);
+}
+
+function updateApprovalButtons(key) {
+  const panel = $('approval-panel');
+  if (!panel) return;
+  const autoPending = state.autoApprovePending.has(key);
+  const pending = state.approvalPending.has(key) || autoPending;
+  for (const control of panel.querySelectorAll('button,input,textarea')) control.disabled = pending;
+  const approve = panel.querySelector('button[type="submit"]');
+  if (approve) approve.textContent = pending
+    ? (autoPending ? '正在自动批准…' : '正在提交…')
+    : '批准并执行';
+}
+
+async function submitApproval(id, callId, action, errorElement) {
+  const key = approvalKey(id, callId);
+  if (state.approvalPending.has(key) || state.decidedApprovals.has(key)) return;
+  state.approvalPending.add(key);
+  errorElement.hidden = true;
+  if (state.renderedApproval === key) updateApprovalButtons(key);
+  try {
+    await api(`${sessionPath(id)}/approvals/${encodeURIComponent(callId)}/${action}`, { method: 'POST', body: {} });
+    state.decidedApprovals.add(key);
+    if (id === state.selectedId && state.snapshot?.approval?.callId === callId) {
+      state.snapshot.approval = null;
+      renderApproval();
+      renderSessionHeader();
+      updateComposer();
+    }
+    notify(action === 'approve' ? '已批准，工具调用将执行。' : '已拒绝该工具调用，它不会执行。');
+  } catch (error) {
+    errorElement.textContent = errorMessage(error);
+    errorElement.hidden = false;
+    if (id !== state.selectedId) notify(`提交工具调用批准失败：${errorMessage(error)}`, 'error');
+  } finally {
+    state.approvalPending.delete(key);
+    if (state.renderedApproval === key) updateApprovalButtons(key);
+  }
 }
 
 function questionKey(id, callId) { return `${id}:${callId}`; }
@@ -1769,6 +1948,7 @@ function attachEvents() {
     }
   });
   $('stop-run').addEventListener('click', stopRun);
+  $('auto-allow-tools').addEventListener('click', toggleAutoAllowTools);
   $('chat-scroll').addEventListener('scroll', updateScrollPosition, { passive: true });
   $('scroll-bottom').addEventListener('click', () => {
     state.nearBottom = true;
@@ -1788,6 +1968,7 @@ function attachEvents() {
 async function init() {
   applyTheme(storedTheme() || systemTheme());
   state.autoScroll = storedAutoScroll();
+  state.autoApproveTools = storedAutoApproveTools();
   applyAutoScroll();
   updateSidebarToggle();
   attachEvents();

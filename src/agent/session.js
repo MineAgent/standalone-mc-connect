@@ -130,6 +130,7 @@ export class AgentSession extends EventEmitter {
     this.status = 'idle';
     this.lastError = undefined;
     this.pendingQuestion = undefined;
+    this.pendingApproval = undefined;
     this.jobs = new Map();
     this.waitJobId = undefined;
     this.subscription = undefined;
@@ -190,7 +191,7 @@ export class AgentSession extends EventEmitter {
    * @returns {Promise<void>}
    */
   async releaseEventPort() {
-    if (this.releasingPort || this.stopping || this.active || this.jobs.size > 0 || this.pendingQuestion !== undefined) {
+    if (this.releasingPort || this.stopping || this.active || this.jobs.size > 0 || this.pendingQuestion !== undefined || this.pendingApproval !== undefined) {
       throw new SessionError('会话正在运行，请先停止当前活动再释放事件端口。', 409);
     }
     if (!this.portReady) return;
@@ -531,6 +532,33 @@ export class AgentSession extends EventEmitter {
         }]);
         continue;
       }
+      let approved;
+      try {
+        approved = await this.requestToolApproval(call, args, signal);
+      } catch (error) {
+        if (signal.aborted || isAbortError(error)) {
+          this.#appendToolResult(call, 'cancelled', canceledContent, { interrupted: true });
+          for (let rest = index + 1; rest < calls.length; rest += 1) {
+            this.#appendToolResult(calls[rest], 'cancelled', canceledContent, { interrupted: true });
+          }
+          return true;
+        }
+        throw error;
+      }
+      if (!approved && !signal.aborted) {
+        this.#appendToolResult(call, 'rejected', [{
+          type: 'text',
+          text: 'The user rejected this tool call. It was not executed. Do not assume that it took effect; wait for user direction or choose another action.',
+        }]);
+        continue;
+      }
+      if (signal.aborted) {
+        this.#appendToolResult(call, 'cancelled', canceledContent, { interrupted: true });
+        for (let rest = index + 1; rest < calls.length; rest += 1) {
+          this.#appendToolResult(calls[rest], 'cancelled', canceledContent, { interrupted: true });
+        }
+        return true;
+      }
       let result;
       try {
         result = await this.tools.execute(call.name, args, {
@@ -747,6 +775,102 @@ export class AgentSession extends EventEmitter {
   }
 
   /**
+   * 等待用户批准一次工具调用。等待期间模型步骤暂停；批准后执行，拒绝后不执行。
+   * @param {object} call 工具调用。
+   * @param {object} args 已解析的参数。
+   * @param {AbortSignal} signal 取消。
+   * @returns {Promise<boolean>} 是否允许执行。
+   */
+  requestToolApproval(call, args, signal) {
+    if (this.pendingApproval !== undefined) {
+      throw new SessionError('This session already has a tool call awaiting approval.', 409);
+    }
+    if (signal?.aborted) throw abortError();
+    const pending = {
+      callId: call.id,
+      name: call.name,
+      arguments: args,
+      createdAt: new Date().toISOString(),
+      resolve: undefined,
+      reject: undefined,
+      settled: false,
+    };
+    const promise = new Promise((resolve, reject) => {
+      pending.resolve = resolve;
+      pending.reject = reject;
+    });
+    this.pendingApproval = pending;
+    const onAbort = () => {
+      if (pending.settled) return;
+      this.#closeApproval(pending);
+      pending.settled = true;
+      pending.reject(abortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    this.emit('event', { type: 'approval', approval: this.#publicApproval(pending) });
+    this.#setStatus('waiting_user');
+    return promise.finally(() => {
+      signal?.removeEventListener('abort', onAbort);
+      if (this.pendingApproval === pending) this.#closeApproval(pending);
+      if (!this.stopping && this.active) this.#setStatus('running');
+    });
+  }
+
+  /**
+   * 关闭当前工具调用审批并通知页面。
+   * @param {object} pending 审批。
+   */
+  #closeApproval(pending) {
+    if (this.pendingApproval !== pending) return;
+    this.pendingApproval = undefined;
+    this.emit('event', { type: 'approval', approval: null });
+  }
+
+  /**
+   * 给页面的审批数据。
+   * @param {object} pending 审批。
+   * @returns {object} 数据。
+   */
+  #publicApproval(pending) {
+    return {
+      callId: pending.callId,
+      name: pending.name,
+      arguments: pending.arguments,
+      createdAt: pending.createdAt,
+    };
+  }
+
+  /**
+   * 批准当前等待中的工具调用。
+   * @param {string} callId 工具调用 id。
+   * @returns {boolean} 是否成功批准。
+   */
+  approveToolCall(callId) {
+    const pending = this.pendingApproval;
+    if (pending === undefined) throw new SessionError('当前没有待批准的工具调用。', 409);
+    if (pending.callId !== callId) throw new SessionError('工具调用审批已经失效或 id 不匹配。', 409);
+    this.#closeApproval(pending);
+    pending.settled = true;
+    pending.resolve(true);
+    return true;
+  }
+
+  /**
+   * 拒绝当前等待中的工具调用；调用不会执行，模型会收到拒绝结果。
+   * @param {string} callId 工具调用 id。
+   * @returns {boolean} 是否成功拒绝。
+   */
+  rejectToolCall(callId) {
+    const pending = this.pendingApproval;
+    if (pending === undefined) throw new SessionError('当前没有待批准的工具调用。', 409);
+    if (pending.callId !== callId) throw new SessionError('工具调用审批已经失效或 id 不匹配。', 409);
+    this.#closeApproval(pending);
+    pending.settled = true;
+    pending.resolve(false);
+    return true;
+  }
+
+  /**
    * 等待用户回答一批问题。运行在回答或取消前保持等待。
    * @param {string} callId 工具调用 id，也是页面的提问 id。
    * @param {object[]} questions 已归一化的问题。
@@ -855,8 +979,9 @@ export class AgentSession extends EventEmitter {
     const hadRun = this.active;
     const hadJobs = this.jobs.size > 0;
     const hadQuestion = this.pendingQuestion !== undefined;
+    const hadApproval = this.pendingApproval !== undefined;
     const hadSubscription = this.eventHub.status(this.id).status === 'active';
-    if (!hadRun && !hadJobs && !hadQuestion && !hadSubscription) return false;
+    if (!hadRun && !hadJobs && !hadQuestion && !hadApproval && !hadSubscription) return false;
 
     this.stopping = true;
     this.stopRequested = true;
@@ -864,6 +989,12 @@ export class AgentSession extends EventEmitter {
     if (this.pendingQuestion !== undefined) {
       const pending = this.pendingQuestion;
       this.#closeQuestion(pending);
+      pending.settled = true;
+      pending.reject(abortError());
+    }
+    if (this.pendingApproval !== undefined) {
+      const pending = this.pendingApproval;
+      this.#closeApproval(pending);
       pending.settled = true;
       pending.reject(abortError());
     }
@@ -880,8 +1011,8 @@ export class AgentSession extends EventEmitter {
       [{
         type: 'text',
         text: isUserStop
-          ? 'The user stopped the current session activity. Ongoing model requests, background jobs, timers, event subscriptions, and pending questions have been stopped. Game actions that already occurred will not be undone. Send a new message to continue; event subscriptions must be re-established.'
-          : `The application is shutting down (${reason === '服务关闭' ? 'service shutdown' : reason}), and current session activity has stopped. Unfinished model requests, background jobs, timers, event subscriptions, and pending questions will not be restored. Game actions that already occurred will not be undone.`,
+          ? 'The user stopped the current session activity. Ongoing model requests, background jobs, timers, event subscriptions, pending tool approvals, and pending questions have been stopped. Game actions that already occurred will not be undone. Send a new message to continue; event subscriptions must be re-established.'
+          : `The application is shutting down (${reason === '服务关闭' ? 'service shutdown' : reason}), and current session activity has stopped. Unfinished model requests, background jobs, timers, event subscriptions, pending tool approvals, and pending questions will not be restored. Game actions that already occurred will not be undone.`,
       }],
     );
     this.lastError = undefined;
@@ -898,7 +1029,7 @@ export class AgentSession extends EventEmitter {
    */
   snapshot() {
     const subscription = this.eventHub.status(this.id);
-    const status = this.pendingQuestion !== undefined
+    const status = this.pendingQuestion !== undefined || this.pendingApproval !== undefined
       ? 'waiting_user'
       : this.active
         ? 'running'
@@ -917,6 +1048,7 @@ export class AgentSession extends EventEmitter {
       running: this.active,
       model: this.#modelInfo(),
       question: this.pendingQuestion === undefined ? null : this.#publicQuestion(this.pendingQuestion),
+      approval: this.pendingApproval === undefined ? null : this.#publicApproval(this.pendingApproval),
       jobs: this.#publicJobs(),
       subscription: subscription.status === 'active' ? subscription : null,
       eventListener: this.eventHub.listenerStatus(),
